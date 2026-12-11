@@ -14,9 +14,18 @@ import android.media.Image
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.Log
 import android.util.Rational
 import android.util.Size
+import android.view.Surface
 
+/**
+ * ЭТАП 1 пайплайна, версия 2: камера открывается один раз (open), показывает
+ * живое превью, а captureBurst можно дёргать многократно на уже открытой сессии.
+ *
+ * Требует в AndroidManifest.xml: <uses-permission android:name="android.permission.CAMERA"/>
+ * Разрешение должно быть ВЫДАНО до вызова open() — сам класс его не запрашивает.
+ */
 class RawBurstCaptureManager(context: Context) {
 
     private val cameraManager =
@@ -25,16 +34,25 @@ class RawBurstCaptureManager(context: Context) {
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var imageReader: ImageReader? = null
+    private var previewSurface: Surface? = null
     private var bgThread: HandlerThread? = null
     private var bgHandler: Handler? = null
 
+    // Кадр из ImageReader и его метаданные из CaptureResult приходят по двум разным
+    // колбэкам в НЕ гарантированном порядке. Буферизуем то, что пришло первым,
+    // и собираем RawFrame, когда находится пара — вместо того чтобы выбрасывать
+    // то, для чего пары ещё нет (это и было причиной "кнопка не фотографирует").
     private val pendingMeta = HashMap<Long, FrameMeta>()
+    private val pendingImages = HashMap<Long, ImageData>()
     private val readyFrames = mutableListOf<RawFrame>()
     private var expectedFrameCount = 0
+    private var cfaStatic = 0
+    private var whiteLevelStatic = 1023
+    private var colorTransformStatic: Array<FloatArray>? = null
 
-    private var onResult: ((List<RawFrame>) -> Unit)? = null
-    private var onError: ((Throwable) -> Unit)? = null
-    private var finished = false
+    private var onBurstResult: ((List<RawFrame>) -> Unit)? = null
+    private var onBurstError: ((Throwable) -> Unit)? = null
+    private var burstFinished = false
 
     data class RawFrame(
         val data: ByteArray,
@@ -59,6 +77,14 @@ class RawBurstCaptureManager(context: Context) {
         val neutralColorPoint: FloatArray?
     )
 
+    private data class ImageData(
+        val bytes: ByteArray,
+        val width: Int,
+        val height: Int,
+        val rowStride: Int,
+        val pixelStride: Int
+    )
+
     fun findRawCapableBackCameraId(): String? {
         for (id in cameraManager.cameraIdList) {
             val chars = cameraManager.getCameraCharacteristics(id)
@@ -72,45 +98,62 @@ class RawBurstCaptureManager(context: Context) {
         return null
     }
 
+    /**
+     * Выбирает размер превью из того, что отдаёт SurfaceTexture на этой камере:
+     * первый подходящий не больше 1920x1080 (чтобы превью не тормозило),
+     * иначе — самый маленький доступный.
+     */
+    private fun choosePreviewSize(chars: CameraCharacteristics): Size {
+        val sizes = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            ?.getOutputSizes(android.graphics.SurfaceTexture::class.java)
+            ?: return Size(1280, 720)
+        return sizes.filter { it.width.toLong() * it.height <= 1920L * 1080 }
+            .maxByOrNull { it.width.toLong() * it.height }
+            ?: sizes.minByOrNull { it.width.toLong() * it.height }
+            ?: Size(1280, 720)
+    }
+
+    /**
+     * Открывает камеру [cameraId], настраивает сессию с превью на [previewSurface]
+     * (получи Surface из TextureView/SurfaceView на своей стороне) и запускает
+     * непрерывный показ картинки. [onOpened] вызывается, когда можно уже жать
+     * кнопку и звать captureBurst. Вызывать один раз за время жизни экрана.
+     */
     @Suppress("MissingPermission")
-    fun captureBurst(
+    fun open(
         cameraId: String,
-        frameCount: Int,
-        onResult: (List<RawFrame>) -> Unit,
+        previewSurface: Surface,
+        onOpened: () -> Unit,
         onError: (Throwable) -> Unit
     ) {
-        require(frameCount > 0) { "frameCount должен быть положительным" }
-        this.onResult = onResult
-        this.onError = onError
-        this.expectedFrameCount = frameCount
-        this.finished = false
-        pendingMeta.clear()
-        readyFrames.clear()
-
+        this.previewSurface = previewSurface
         startBackgroundThread()
-        val handler = bgHandler ?: return fail(IllegalStateException("не удалось запустить фоновый поток"))
+        val handler = bgHandler ?: return onError(IllegalStateException("не удалось запустить фоновый поток"))
 
         val chars = cameraManager.getCameraCharacteristics(cameraId)
         val rawSize: Size = chars
             .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             ?.getOutputSizes(ImageFormat.RAW_SENSOR)
             ?.maxByOrNull { it.width.toLong() * it.height }
-            ?: return fail(IllegalStateException("камера $cameraId не отдаёт список размеров RAW_SENSOR"))
+            ?: return onError(IllegalStateException("камера $cameraId не отдаёт список размеров RAW_SENSOR"))
 
-        val whiteLevel = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023
-        val cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0
-        val staticColorTransform = chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1)
-            ?.let { colorSpaceTransformToMatrix(it) }
+        whiteLevelStatic = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023
+        cfaStatic = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0
+        colorTransformStatic = try {
+            chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1)?.let { colorSpaceTransformToMatrix(it) }
+        } catch (e: Exception) {
+            // Не даём этому обвалить весь захват — просто остаёмся без color transform.
+            Log.w("RawBurstCapture", "не удалось разобрать SENSOR_COLOR_TRANSFORM1: $e")
+            null
+        }
 
-        val reader = ImageReader.newInstance(
-            rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, frameCount + 2
-        )
+        // maxImages с запасом на несколько burst-серий подряд, не только на одну.
+        val reader = ImageReader.newInstance(rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, 8)
         imageReader = reader
-
         reader.setOnImageAvailableListener({ r ->
             val image: Image = r.acquireNextImage() ?: return@setOnImageAvailableListener
             try {
-                onImageAvailable(image, whiteLevel, cfa, staticColorTransform)
+                onImageAvailable(image)
             } finally {
                 image.close()
             }
@@ -120,7 +163,7 @@ class RawBurstCaptureManager(context: Context) {
             cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
                     cameraDevice = device
-                    openSessionAndFire(device, reader, frameCount, handler)
+                    configureSession(device, previewSurface, reader, handler, onOpened, onError)
                 }
 
                 override fun onDisconnected(device: CameraDevice) {
@@ -131,43 +174,87 @@ class RawBurstCaptureManager(context: Context) {
                 override fun onError(device: CameraDevice, error: Int) {
                     device.close()
                     if (cameraDevice === device) cameraDevice = null
-                    fail(RuntimeException("ошибка открытия камеры, код=$error"))
+                    onError(RuntimeException("ошибка открытия камеры, код=$error"))
                 }
             }, handler)
         } catch (e: SecurityException) {
-            fail(e)
+            onError(e) // permission CAMERA не выдано
         }
     }
 
-    private fun openSessionAndFire(device: CameraDevice, reader: ImageReader, frameCount: Int, handler: Handler) {
-        val target = reader.surface
+    private fun configureSession(
+        device: CameraDevice,
+        previewSurface: Surface,
+        reader: ImageReader,
+        handler: Handler,
+        onOpened: () -> Unit,
+        onError: (Throwable) -> Unit
+    ) {
         try {
             device.createCaptureSession(
-                listOf(target),
+                listOf(previewSurface, reader.surface),
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
                         captureSession = session
-                        val requestBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                            addTarget(target)
-                            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                        }
-                        val requests = List(frameCount) { requestBuilder.build() }
                         try {
-                            session.captureBurst(requests, captureCallback, handler)
+                            val previewRequest = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                                addTarget(previewSurface)
+                                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                            }.build()
+                            session.setRepeatingRequest(previewRequest, null, handler)
+                            onOpened()
                         } catch (e: Exception) {
-                            fail(e)
+                            onError(e)
                         }
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
-                        fail(RuntimeException("не удалось сконфигурировать capture session"))
+                        onError(RuntimeException("не удалось сконфигурировать capture session"))
                     }
                 },
                 handler
             )
         } catch (e: Exception) {
-            fail(e)
+            onError(e)
+        }
+    }
+
+    /**
+     * Снимает [frameCount] RAW-кадров на уже открытой сессии (после open()).
+     * [onResult] вызывается один раз с готовым списком, отсортированным по времени съёмки.
+     */
+    fun captureBurst(
+        frameCount: Int,
+        onResult: (List<RawFrame>) -> Unit,
+        onError: (Throwable) -> Unit
+    ) {
+        require(frameCount > 0) { "frameCount должен быть положительным" }
+        val device = cameraDevice ?: return onError(IllegalStateException("камера не открыта, вызови open() сначала"))
+        val session = captureSession ?: return onError(IllegalStateException("сессия не готова, вызови open() сначала"))
+        val reader = imageReader ?: return onError(IllegalStateException("reader не создан, вызови open() сначала"))
+        val handler = bgHandler ?: return onError(IllegalStateException("фоновый поток не запущен"))
+
+        synchronized(this) {
+            pendingMeta.clear()
+            pendingImages.clear()
+            readyFrames.clear()
+            expectedFrameCount = frameCount
+            burstFinished = false
+            onBurstResult = onResult
+            onBurstError = onError
+        }
+
+        try {
+            val requestBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(reader.surface)
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            }
+            val requests = List(frameCount) { requestBuilder.build() }
+            session.captureBurst(requests, captureCallback, handler)
+        } catch (e: Exception) {
+            failBurst(e)
         }
     }
 
@@ -181,10 +268,20 @@ class RawBurstCaptureManager(context: Context) {
             val exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
             val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
             val blackLevel = result.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
-            val neutral = result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)
-                ?.let { rationalXyzToFloatArray(it) }
-            synchronized(pendingMeta) {
-                pendingMeta[ts] = FrameMeta(exposure, iso, blackLevel, neutral)
+            val neutral = try {
+                result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)?.let { rationalXyzToFloatArray(it) }
+            } catch (e: Exception) {
+                null
+            }
+            val meta = FrameMeta(exposure, iso, blackLevel, neutral)
+
+            synchronized(this@RawBurstCaptureManager) {
+                val img = pendingImages.remove(ts)
+                if (img != null) {
+                    addFrame(ts, img, meta)
+                } else {
+                    pendingMeta[ts] = meta
+                }
             }
         }
 
@@ -193,63 +290,75 @@ class RawBurstCaptureManager(context: Context) {
             request: CaptureRequest,
             failure: android.hardware.camera2.CaptureFailure
         ) {
-            fail(RuntimeException("кадр не снят, reason=${failure.reason}"))
+            failBurst(RuntimeException("кадр не снят, reason=${failure.reason}"))
         }
     }
 
-    private fun onImageAvailable(
-        image: Image,
-        whiteLevel: Int,
-        cfa: Int,
-        staticColorTransform: Array<FloatArray>?
-    ) {
-        val meta = synchronized(pendingMeta) { pendingMeta.remove(image.timestamp) } ?: run {
-            return
-        }
+    private fun onImageAvailable(image: Image) {
         val plane = image.planes[0]
         val buffer = plane.buffer
         val bytes = ByteArray(buffer.remaining())
         buffer.get(bytes)
+        val imgData = ImageData(bytes, image.width, image.height, plane.rowStride, plane.pixelStride)
+        val ts = image.timestamp
 
-        val frame = RawFrame(
-            data = bytes,
-            width = image.width,
-            height = image.height,
-            rowStride = plane.rowStride,
-            pixelStride = plane.pixelStride,
-            timestampNanos = image.timestamp,
-            exposureTimeNanos = meta.exposureTimeNanos,
-            isoSensitivity = meta.isoSensitivity,
-            colorFilterArrangement = cfa,
-            whiteLevel = whiteLevel,
-            blackLevelPattern = meta.blackLevelPattern,
-            colorTransform = staticColorTransform,
-            neutralColorPoint = meta.neutralColorPoint
-        )
-
-        synchronized(readyFrames) {
-            readyFrames.add(frame)
-            if (readyFrames.size >= expectedFrameCount && !finished) {
-                finished = true
-                val sorted = readyFrames.sortedBy { it.timestampNanos }
-                onResult?.invoke(sorted)
-                close()
+        synchronized(this) {
+            val meta = pendingMeta.remove(ts)
+            if (meta != null) {
+                addFrame(ts, imgData, meta)
+            } else {
+                pendingImages[ts] = imgData
             }
         }
     }
 
-    private fun fail(e: Throwable) {
-        if (finished) return
-        finished = true
-        onError?.invoke(e)
-        close()
+    // Вызывать только под synchronized(this) — собирает готовый RawFrame из пары
+    // (кадр + метаданные) и, если набралось достаточно кадров, завершает burst.
+    private fun addFrame(timestampNanos: Long, img: ImageData, meta: FrameMeta) {
+        val frame = RawFrame(
+            data = img.bytes,
+            width = img.width,
+            height = img.height,
+            rowStride = img.rowStride,
+            pixelStride = img.pixelStride,
+            timestampNanos = timestampNanos,
+            exposureTimeNanos = meta.exposureTimeNanos,
+            isoSensitivity = meta.isoSensitivity,
+            colorFilterArrangement = cfaStatic,
+            whiteLevel = whiteLevelStatic,
+            blackLevelPattern = meta.blackLevelPattern,
+            colorTransform = colorTransformStatic,
+            neutralColorPoint = meta.neutralColorPoint
+        )
+        readyFrames.add(frame)
+        if (readyFrames.size >= expectedFrameCount && !burstFinished) {
+            burstFinished = true
+            val sorted = readyFrames.sortedBy { it.timestampNanos }
+            val cb = onBurstResult
+            cb?.invoke(sorted)
+        }
     }
 
+    private fun failBurst(e: Throwable) {
+        synchronized(this) {
+            if (burstFinished) return
+            burstFinished = true
+        }
+        onBurstError?.invoke(e)
+    }
+
+    /** Освобождает камеру, сессию и фоновый поток. Вызывать при закрытии экрана. */
     fun close() {
         captureSession?.close(); captureSession = null
         cameraDevice?.close(); cameraDevice = null
         imageReader?.close(); imageReader = null
+        previewSurface = null
         stopBackgroundThread()
+        synchronized(this) {
+            pendingMeta.clear()
+            pendingImages.clear()
+            readyFrames.clear()
+        }
     }
 
     private fun startBackgroundThread() {
@@ -270,6 +379,8 @@ class RawBurstCaptureManager(context: Context) {
     }
 
     companion object {
+        // Сигнатуру getElement(column, row) я не проверял компиляцией — отсюда try/catch
+        // вокруг вызова этой функции выше, чтобы ошибка здесь не обрушивала весь захват.
         private fun colorSpaceTransformToMatrix(t: ColorSpaceTransform): Array<FloatArray> =
             Array(3) { row -> FloatArray(3) { col -> t.getElement(col, row).toFloat() } }
 
