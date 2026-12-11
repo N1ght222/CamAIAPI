@@ -1,5 +1,38 @@
-// Корневой (project-level) build-файл.
+// Это содержимое файла app/build.gradle.kts (переименовано здесь, т.к. имя
+// совпадало бы с корневым build.gradle.kts — при копировании назови его build.gradle.kts).
 plugins {
-    id("com.android.application") version "8.13.2" apply false
-    id("org.jetbrains.kotlin.android") version "2.2.21" apply false
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "com.example.camaiapi"
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = "com.example.camaiapi"
+        minSdk = 26
+        targetSdk = 35
+        versionCode = 1
+        versionName = "1.0"
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+        }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+}
+
+dependencies {
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+    implementation("androidx.activity:activity-ktx:1.9.3") // нужен для registerForActivityResult
 }
