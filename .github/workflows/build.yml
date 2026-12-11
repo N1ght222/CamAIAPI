@@ -1,1 +1,44 @@
+# Положить как: .github/workflows/build.yml  (папка .github именно с точкой в начале)
+#
+# При каждом пуше в main GitHub сам соберёт APK на своём сервере.
+# Результат появляется на вкладке Actions репозитория → нужный запуск →
+# внизу страницы раздел "Artifacts" → скачать zip → в нём app-debug.apk.
+name: Build debug APK
 
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:   # добавляет кнопку "Run workflow" на вкладке Actions для ручного запуска
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install SDK platform and build-tools
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.13'
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: app-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
