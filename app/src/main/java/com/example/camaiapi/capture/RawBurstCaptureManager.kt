@@ -1,7 +1,5 @@
 package com.example.camaiapi.capture
 
-// TODO: поправь package под свой applicationId из build.gradle.
-
 import android.content.Context
 import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCaptureSession
@@ -19,18 +17,6 @@ import android.os.HandlerThread
 import android.util.Rational
 import android.util.Size
 
-/**
- * ЭТАП 1 пайплайна: захват серии (burst) необработанных RAW_SENSOR кадров.
- * Этот модуль только снимает и отдаёт кадры со всеми метаданными сенсора,
- * нужными для следующего этапа (выравнивание + слияние). Сам merge сюда
- * не входит — это отдельный модуль.
- *
- * Требует в AndroidManifest.xml: <uses-permission android:name="android.permission.CAMERA"/>
- * Разрешение должно быть ВЫДАНО (runtime permission) до вызова captureBurst —
- * сам класс его не запрашивает.
- *
- * minSdk 26 (см. комментарий в чате, откуда взят этот файл).
- */
 class RawBurstCaptureManager(context: Context) {
 
     private val cameraManager =
@@ -42,9 +28,6 @@ class RawBurstCaptureManager(context: Context) {
     private var bgThread: HandlerThread? = null
     private var bgHandler: Handler? = null
 
-    // Кадры из ImageReader и метаданные из CaptureResult приходят отдельно и
-    // в разном порядке — связываем их по SENSOR_TIMESTAMP (момент экспозиции),
-    // это задокументированный Google способ сопоставления для burst-съёмки.
     private val pendingMeta = HashMap<Long, FrameMeta>()
     private val readyFrames = mutableListOf<RawFrame>()
     private var expectedFrameCount = 0
@@ -53,21 +36,20 @@ class RawBurstCaptureManager(context: Context) {
     private var onError: ((Throwable) -> Unit)? = null
     private var finished = false
 
-    /** Один RAW-кадр + всё, что понадобится для выравнивания/слияния на следующем этапе. */
     data class RawFrame(
-        val data: ByteArray,            // Bayer-данные как в Image.planes[0].buffer, без копии-разворота
+        val data: ByteArray,
         val width: Int,
         val height: Int,
-        val rowStride: Int,             // байт на строку — может быть больше width * bytesPerPixel, учитывай при разборе
+        val rowStride: Int,
         val pixelStride: Int,
-        val timestampNanos: Long,       // SENSOR_TIMESTAMP, для сортировки и синхронизации между кадрами
+        val timestampNanos: Long,
         val exposureTimeNanos: Long,
         val isoSensitivity: Int,
-        val colorFilterArrangement: Int,     // CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT (RGGB/BGGR/...)
+        val colorFilterArrangement: Int,
         val whiteLevel: Int,
-        val blackLevelPattern: FloatArray?,  // 4 значения по CFA-каналам, null если сенсор их не отдал
-        val colorTransform: Array<FloatArray>?, // 3x3 sensor->sRGB, null если недоступно на этом сенсоре
-        val neutralColorPoint: FloatArray?      // баланс белого as-shot (x,y,z), null если недоступно
+        val blackLevelPattern: FloatArray?,
+        val colorTransform: Array<FloatArray>?,
+        val neutralColorPoint: FloatArray?
     )
 
     private data class FrameMeta(
@@ -77,11 +59,6 @@ class RawBurstCaptureManager(context: Context) {
         val neutralColorPoint: FloatArray?
     )
 
-    /**
-     * Находит заднюю камеру, которая поддерживает RAW_SENSOR.
-     * Возвращает null, если ни одна задняя камера это не умеет —
-     * дальше по этому пайплайну снимать тогда нечем.
-     */
     fun findRawCapableBackCameraId(): String? {
         for (id in cameraManager.cameraIdList) {
             val chars = cameraManager.getCameraCharacteristics(id)
@@ -95,14 +72,6 @@ class RawBurstCaptureManager(context: Context) {
         return null
     }
 
-    /**
-     * Снимает [frameCount] RAW-кадров подряд с камеры [cameraId].
-     * [onResult] вызывается ровно один раз с готовым списком (отсортирован по времени съёмки),
-     * [onError] — если что-то пошло не так на любом шаге. После вызова любого из них
-     * ресурсы камеры освобождаются сами (close() вызывать не обязательно, но безопасно).
-     *
-     * Permission CAMERA должно быть уже выдано — это ответственность вызывающего кода.
-     */
     @Suppress("MissingPermission")
     fun captureBurst(
         cameraId: String,
@@ -130,8 +99,6 @@ class RawBurstCaptureManager(context: Context) {
 
         val whiteLevel = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023
         val cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0
-        // Статический color transform как запасной вариант, если конкретный кадр его не отдаст
-        // через CaptureResult (часть сенсоров отдаёт его только в CameraCharacteristics).
         val staticColorTransform = chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1)
             ?.let { colorSpaceTransformToMatrix(it) }
 
@@ -168,7 +135,7 @@ class RawBurstCaptureManager(context: Context) {
                 }
             }, handler)
         } catch (e: SecurityException) {
-            fail(e) // permission CAMERA не выдано
+            fail(e)
         }
     }
 
@@ -213,7 +180,6 @@ class RawBurstCaptureManager(context: Context) {
             val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
             val exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
             val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
-            // SENSOR_DYNAMIC_BLACK_LEVEL — float[4], есть не на всех сенсорах/прошивках.
             val blackLevel = result.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
             val neutral = result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)
                 ?.let { rationalXyzToFloatArray(it) }
@@ -238,10 +204,6 @@ class RawBurstCaptureManager(context: Context) {
         staticColorTransform: Array<FloatArray>?
     ) {
         val meta = synchronized(pendingMeta) { pendingMeta.remove(image.timestamp) } ?: run {
-            // Метаданные для этого кадра ещё не пришли (редко, но возможно из-за порядка колбэков) —
-            // в первой версии модуля просто пропускаем такой кадр, а не пытаемся его дождаться.
-            // TODO: если это будет происходить часто на твоём устройстве — заменить на буферизацию
-            // с ожиданием, а не пропуск.
             return
         }
         val plane = image.planes[0]
@@ -283,7 +245,6 @@ class RawBurstCaptureManager(context: Context) {
         close()
     }
 
-    /** Освобождает камеру, сессию и фоновый поток. Безопасно вызывать повторно. */
     fun close() {
         captureSession?.close(); captureSession = null
         cameraDevice?.close(); cameraDevice = null
@@ -309,15 +270,9 @@ class RawBurstCaptureManager(context: Context) {
     }
 
     companion object {
-        /**
-         * ColorSpaceTransform -> float[3][3]. Сигнатуру getElement(column, row) проверь
-         * по официальной документации Camera2 для своей версии Android — на момент
-         * написания этого файла я не могу это скомпилировать и сверить напрямую.
-         */
         private fun colorSpaceTransformToMatrix(t: ColorSpaceTransform): Array<FloatArray> =
             Array(3) { row -> FloatArray(3) { col -> t.getElement(col, row).toFloat() } }
 
-        /** Rational[3] (x, y, z баланса белого as-shot) -> FloatArray(3). */
         private fun rationalXyzToFloatArray(r: Array<Rational>): FloatArray? =
             if (r.size >= 3) floatArrayOf(r[0].toFloat(), r[1].toFloat(), r[2].toFloat()) else null
     }
