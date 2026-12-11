@@ -1,14 +1,9 @@
-# Положить как: .github/workflows/build.yml  (папка .github именно с точкой в начале)
-#
-# При каждом пуше в main GitHub сам соберёт APK на своём сервере.
-# Результат появляется на вкладке Actions репозитория → нужный запуск →
-# внизу страницы раздел "Artifacts" → скачать zip → в нём app-debug.apk.
 name: Build debug APK
 
 on:
   push:
     branches: [ "main" ]
-  workflow_dispatch:   # добавляет кнопку "Run workflow" на вкладке Actions для ручного запуска
+  workflow_dispatch:
 
 jobs:
   build:
