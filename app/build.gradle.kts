@@ -1,5 +1,3 @@
-// Это содержимое файла app/build.gradle.kts (переименовано здесь, т.к. имя
-// совпадало бы с корневым build.gradle.kts — при копировании назови его build.gradle.kts).
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -34,5 +32,5 @@ android {
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
-    implementation("androidx.activity:activity-ktx:1.9.3") // нужен для registerForActivityResult
+    implementation("androidx.activity:activity-ktx:1.9.3")
 }
