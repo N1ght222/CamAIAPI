@@ -10,11 +10,6 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.example.camaiapi.capture.RawBurstCaptureManager
 
-/**
- * Временный тестовый экран только для проверки ЭТАПА 1 (burst-захват).
- * Когда появятся следующие этапы пайплайна (выравнивание, слияние), этот
- * экран заменится на настоящий UI приложения — пока это просто "кнопка и лог".
- */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var statusText: TextView
