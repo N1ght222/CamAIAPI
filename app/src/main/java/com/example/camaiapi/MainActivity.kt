@@ -17,17 +17,17 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.exifinterface.media.ExifInterface
 import com.example.camaiapi.capture.RawBurstCaptureManager
 import com.example.camaiapi.process.GallerySaver
 import com.example.camaiapi.process.SimpleDebayer
 import com.example.camaiapi.ui.AutoFitTextureView
-import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Тестовый экран ЭТАПА 1: живое превью с камеры (9:16, обрезка по центру,
- * без чёрных полос), кнопка снимает серию RAW-кадров, первый кадр черновым
- * демозаиком превращается в JPEG и сохраняется в галерею — просто чтобы
- * видеть результат, пока не готово настоящее слияние (HDR+).
+ * с поворотом под сенсор), кнопка снимает серию RAW-кадров, первый кадр
+ * черновым демозаиком превращается в JPEG и сохраняется в галерею.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -39,9 +39,14 @@ class MainActivity : AppCompatActivity() {
     private var cameraReady = false
     private var currentPreviewSize: Size? = null
 
-    // Соотношение сторон ОКНА показа (не сенсора) — здесь можно будет переключать
-    // на 1:1 и другие варианты позже, когда дойдём до выбора формата в UI.
-    private val targetPreviewAspect = Size(9, 16)
+    // Поворот сенсора в градусах (обычно 90 у задней камеры). Если после сборки
+    // картинка повернётся НЕ в ту сторону (например, вверх ногами или зеркально
+    // не так) — поменяй это значение на 270 (или -90), это единственное место.
+    private var sensorRotationDeg = 90
+
+    // Квадратное окно показа — помещается в экран по ширине, сверху/снизу
+    // недостающее место просто чёрное (как режим 1:1 в обычных камерах).
+    private val targetPreviewAspect = Size(1, 1)
 
     private fun requiredPermissions(): Array<String> =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -95,7 +100,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // Скрывает статус-бар и навигацию; смахивание с края временно их вернёт.
     private fun hideSystemBars() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, window.decorView).apply {
@@ -106,13 +110,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) hideSystemBars() // система может сбросить режим при возврате фокуса
+        if (hasFocus) hideSystemBars()
     }
 
     override fun onResume() {
         super.onResume()
-        // Если surface уже существует (вернулись из фона, не первый запуск) — переоткрываем
-        // камеру здесь, а не ждём onSurfaceTextureAvailable, который в этом случае не вызовется.
         if (previewView.isAvailable && hasAllPermissions() && !cameraReady) {
             tryOpenCamera()
         }
@@ -120,8 +122,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
-        // ВАЖНО: камеру нужно отпускать уже здесь, а не только в onDestroy — иначе при
-        // возврате в приложение без закрытия процесса получаем "камера уже используется".
         cameraReady = false
         captureButton.isEnabled = false
         captureManager.close()
@@ -139,8 +139,7 @@ class MainActivity : AppCompatActivity() {
             statusText.text = "Не удалось определить размер RAW у камеры $cameraId"
             return
         }
-        // Поток с камеры запрашиваем в его родном соотношении (обычно 4:3) — обрезку под
-        // 9:16 экрана делает Matrix в configureTransform, а не сам HW-стрим.
+        sensorRotationDeg = captureManager.getSensorOrientation(cameraId)
         val previewSize = captureManager.choosePreviewStreamSize(cameraId, rawSize)
         currentPreviewSize = previewSize
         texture.setDefaultBufferSize(previewSize.width, previewSize.height)
@@ -163,23 +162,46 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    // Обрезка потока камеры (bufferSize) по центру, чтобы заполнить previewView без
-    // искажений и без чёрных полос. Ориентацию НЕ трогаем — на этом устройстве превью
-    // и так показывалось правильной стороной без поворота, трогать то, что уже работает,
-    // лишний риск.
+    /**
+     * Поворот + вписывание (БЕЗ обрезки — лишнее место чёрное) потока камеры
+     * под previewView. Собрано по шагам, которые можно проверить логически:
+     *
+     * 1. TextureView по умолчанию растягивает весь буфер НЕравномерно под
+     *    размеры View, не глядя на реальные пропорции буфера. Сначала это
+     *    растяжение отменяем — возвращаем содержимому его настоящие пропорции.
+     * 2. Центрируем результат относительно центра View.
+     * 3. Поворачиваем на угол сенсора вокруг центра View.
+     * 4. Равномерно масштабируем, используя МЕНЬШИЙ из двух коэффициентов
+     *    (min, не max) — это даёт "вписать целиком" с чёрными полями, а не
+     *    "заполнить с обрезкой".
+     */
     private fun configureTransform(viewWidth: Int, viewHeight: Int, bufferSize: Size) {
         if (viewWidth <= 0 || viewHeight <= 0) return
-        val scale = max(
-            viewWidth.toFloat() / bufferSize.width,
-            viewHeight.toFloat() / bufferSize.height
+        val cx = viewWidth / 2f
+        val cy = viewHeight / 2f
+        val matrix = Matrix()
+
+        matrix.setScale(
+            bufferSize.width.toFloat() / viewWidth,
+            bufferSize.height.toFloat() / viewHeight
         )
-        val scaledW = bufferSize.width * scale
-        val scaledH = bufferSize.height * scale
-        val matrix = Matrix().apply {
-            setScale(scale, scale)
-            postTranslate((viewWidth - scaledW) / 2f, (viewHeight - scaledH) / 2f)
-        }
+        matrix.postTranslate(cx - bufferSize.width / 2f, cy - bufferSize.height / 2f)
+        matrix.postRotate(sensorRotationDeg.toFloat(), cx, cy)
+
+        val rotated = sensorRotationDeg == 90 || sensorRotationDeg == 270
+        val contentW = if (rotated) bufferSize.height else bufferSize.width
+        val contentH = if (rotated) bufferSize.width else bufferSize.height
+        val fitScale = min(viewWidth.toFloat() / contentW, viewHeight.toFloat() / contentH)
+        matrix.postScale(fitScale, fitScale, cx, cy)
+
         previewView.setTransform(matrix)
+    }
+
+    private fun exifOrientationFor(degrees: Int): Int = when (degrees) {
+        90 -> ExifInterface.ORIENTATION_ROTATE_90
+        180 -> ExifInterface.ORIENTATION_ROTATE_180
+        270 -> ExifInterface.ORIENTATION_ROTATE_270
+        else -> ExifInterface.ORIENTATION_NORMAL
     }
 
     private fun runCaptureTest() {
@@ -195,7 +217,8 @@ class MainActivity : AppCompatActivity() {
                         val bitmap = SimpleDebayer.toPreviewBitmap(first)
                         saveMessage = if (bitmap != null) {
                             val uri = GallerySaver.saveJpeg(
-                                this, bitmap, "camaiapi_${System.currentTimeMillis()}"
+                                this, bitmap, "camaiapi_${System.currentTimeMillis()}",
+                                exifOrientationFor(sensorRotationDeg)
                             )
                             if (uri != null) "\nСохранено в галерею (черновое качество)" else "\nНе удалось сохранить в галерею"
                         } else {
