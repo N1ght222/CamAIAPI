@@ -12,6 +12,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.example.camaiapi.capture.RawBurstCaptureManager
+import com.example.camaiapi.ui.AutoFitTextureView
 
 /**
  * Тестовый экран ЭТАПА 1: показывает живое превью с камеры и по кнопке
@@ -22,7 +23,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var statusText: TextView
     private lateinit var captureButton: Button
-    private lateinit var previewView: TextureView
+    private lateinit var previewView: AutoFitTextureView
     private lateinit var captureManager: RawBurstCaptureManager
     private var cameraReady = false
 
@@ -70,6 +71,17 @@ class MainActivity : AppCompatActivity() {
             statusText.text = "Задняя камера не поддерживает RAW_SENSOR на этом устройстве"
             return
         }
+        val rawSize = captureManager.getRawSize(cameraId)
+        if (rawSize == null) {
+            statusText.text = "Не удалось определить размер RAW у камеры $cameraId"
+            return
+        }
+        // Соотношение сторон превью = соотношение сторон итогового RAW-кадра,
+        // иначе получаем перекошенную картинку, как на первом скриншоте.
+        previewView.setAspectRatio(rawSize.width, rawSize.height)
+        val previewSize = captureManager.choosePreviewStreamSize(cameraId, rawSize)
+        texture.setDefaultBufferSize(previewSize.width, previewSize.height)
+
         statusText.text = "Открываю камеру $cameraId…"
         captureManager.open(
             cameraId = cameraId,
