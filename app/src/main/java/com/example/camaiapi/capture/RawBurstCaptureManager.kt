@@ -110,6 +110,15 @@ class RawBurstCaptureManager(context: Context) {
     }
 
     /**
+     * На сколько градусов (0/90/180/270) физически развёрнут сенсор относительно
+     * того, как обычно держат телефон. У подавляющего большинства телефонов для
+     * задней камеры это 90 — но это реальное значение с устройства, а не догадка.
+     */
+    fun getSensorOrientation(cameraId: String): Int =
+        cameraManager.getCameraCharacteristics(cameraId)
+            .get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+
+    /**
      * Какой размер потока превью (SurfaceTexture) выбрать для этой камеры, чтобы
      * кадрирование совпадало с итоговым RAW-фото. Вызови ДО Surface(texture):
      * texture.setDefaultBufferSize(size.width, size.height), и только потом
