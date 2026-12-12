@@ -7,18 +7,38 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import java.io.FileOutputStream
 
 /** Сохраняет Bitmap как JPEG в Pictures/CamAIAPI. Вызывать НЕ на главном потоке. */
 object GallerySaver {
 
-    fun saveJpeg(context: Context, bitmap: Bitmap, displayName: String): Uri? =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+    /**
+     * [exifOrientation] — одна из констант ExifInterface.ORIENTATION_* (например
+     * ORIENTATION_ROTATE_90), чтобы галерея показывала фото повёрнутым правильно.
+     */
+    fun saveJpeg(context: Context, bitmap: Bitmap, displayName: String, exifOrientation: Int): Uri? {
+        val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             saveViaMediaStoreQPlus(context, bitmap, displayName)
         } else {
             saveLegacy(context, bitmap, displayName)
+        } ?: return null
+        writeExifOrientation(context, uri, exifOrientation)
+        return uri
+    }
+
+    private fun writeExifOrientation(context: Context, uri: Uri, orientation: Int) {
+        try {
+            context.contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                val exif = ExifInterface(pfd.fileDescriptor)
+                exif.setAttribute(ExifInterface.TAG_ORIENTATION, orientation.toString())
+                exif.saveAttributes()
+            }
+        } catch (e: Exception) {
+            // Не критично: сам файл уже сохранён, просто останется без тега поворота.
         }
+    }
 
     private fun saveViaMediaStoreQPlus(context: Context, bitmap: Bitmap, displayName: String): Uri? {
         val values = ContentValues().apply {
