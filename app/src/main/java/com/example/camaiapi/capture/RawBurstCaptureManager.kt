@@ -99,18 +99,52 @@ class RawBurstCaptureManager(context: Context) {
     }
 
     /**
-     * Выбирает размер превью из того, что отдаёт SurfaceTexture на этой камере:
-     * первый подходящий не больше 1920x1080 (чтобы превью не тормозило),
-     * иначе — самый маленький доступный.
+     * Реальный размер RAW-кадра этой камеры (например 4096x3072, т.е. 4:3).
+     * Вызывай ДО open(), чтобы заранее выставить соотношение сторон превью
+     * через AutoFitTextureView.setAspectRatio(width, height) — тогда превью
+     * не будет растянуто/перекошено относительно итогового кадра.
      */
-    private fun choosePreviewSize(chars: CameraCharacteristics): Size {
+    fun getRawSize(cameraId: String): Size? {
+        val chars = cameraManager.getCameraCharacteristics(cameraId)
+        return findMaxRawSize(chars)
+    }
+
+    /**
+     * Какой размер потока превью (SurfaceTexture) выбрать для этой камеры, чтобы
+     * кадрирование совпадало с итоговым RAW-фото. Вызови ДО Surface(texture):
+     * texture.setDefaultBufferSize(size.width, size.height), и только потом
+     * создавай Surface из этой SurfaceTexture.
+     */
+    fun choosePreviewStreamSize(cameraId: String, rawSize: Size): Size {
+        val chars = cameraManager.getCameraCharacteristics(cameraId)
+        return choosePreviewSize(chars, rawSize)
+    }
+
+    private fun findMaxRawSize(chars: CameraCharacteristics): Size? =
+        chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            ?.getOutputSizes(ImageFormat.RAW_SENSOR)
+            ?.maxByOrNull { it.width.toLong() * it.height }
+
+    /**
+     * Выбирает размер превью из того, что отдаёт SurfaceTexture на этой камере:
+     * приоритет — совпадение соотношения сторон с [rawSize] (чтобы кадрирование
+     * в превью совпадало с итоговым фото), среди таких — покрупнее, но не больше
+     * 1920x1080 (чтобы превью не тормозило). Если точного совпадения аспекта нет —
+     * берём любой такого же порядка размера, не подгоняя насильно под чужой аспект.
+     */
+    private fun choosePreviewSize(chars: CameraCharacteristics, rawSize: Size): Size {
         val sizes = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             ?.getOutputSizes(android.graphics.SurfaceTexture::class.java)
-            ?: return Size(1280, 720)
-        return sizes.filter { it.width.toLong() * it.height <= 1920L * 1080 }
+            ?: return rawSize
+        val targetAspect = rawSize.width.toDouble() / rawSize.height
+        val matchingAspect = sizes.filter { s ->
+            kotlin.math.abs(s.width.toDouble() / s.height - targetAspect) < 0.02
+        }
+        val pool = matchingAspect.ifEmpty { sizes.toList() }
+        return pool.filter { it.width.toLong() * it.height <= 1920L * 1080 }
             .maxByOrNull { it.width.toLong() * it.height }
-            ?: sizes.minByOrNull { it.width.toLong() * it.height }
-            ?: Size(1280, 720)
+            ?: pool.minByOrNull { it.width.toLong() * it.height }
+            ?: rawSize
     }
 
     /**
@@ -131,10 +165,7 @@ class RawBurstCaptureManager(context: Context) {
         val handler = bgHandler ?: return onError(IllegalStateException("не удалось запустить фоновый поток"))
 
         val chars = cameraManager.getCameraCharacteristics(cameraId)
-        val rawSize: Size = chars
-            .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            ?.getOutputSizes(ImageFormat.RAW_SENSOR)
-            ?.maxByOrNull { it.width.toLong() * it.height }
+        val rawSize: Size = findMaxRawSize(chars)
             ?: return onError(IllegalStateException("камера $cameraId не отдаёт список размеров RAW_SENSOR"))
 
         whiteLevelStatic = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023
