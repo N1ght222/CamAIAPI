@@ -15,6 +15,7 @@
         android:required="false" />
 
     <application
+        android:largeHeap="true"
         android:allowBackup="true"
         android:label="CamAIAPI"
         android:theme="@style/Theme.CamAIAPI"
