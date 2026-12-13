@@ -6,10 +6,12 @@ import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.ColorSpaceTransform
+import android.hardware.camera2.params.LensShadingMap
 import android.media.Image
 import android.media.ImageReader
 import android.os.Handler
@@ -49,6 +51,9 @@ class RawBurstCaptureManager(context: Context) {
     private var cfaStatic = 0
     private var whiteLevelStatic = 1023
     private var colorTransformStatic: Array<FloatArray>? = null
+    private var blackLevelStatic: FloatArray? = null
+    private var characteristicsStatic: CameraCharacteristics? = null
+    private var lensShadingMapSupported = false
 
     private var onBurstResult: ((List<RawFrame>) -> Unit)? = null
     private var onBurstError: ((Throwable) -> Unit)? = null
@@ -67,14 +72,20 @@ class RawBurstCaptureManager(context: Context) {
         val whiteLevel: Int,
         val blackLevelPattern: FloatArray?,
         val colorTransform: Array<FloatArray>?,
-        val neutralColorPoint: FloatArray?
+        val neutralColorPoint: FloatArray?,
+        /** Нужны для сохранения DNG (DngCreator) и для честной цветопередачи. */
+        val characteristics: CameraCharacteristics? = null,
+        val captureResult: TotalCaptureResult? = null,
+        val lensShadingMap: LensShadingMap? = null
     )
 
     private data class FrameMeta(
         val exposureTimeNanos: Long,
         val isoSensitivity: Int,
         val blackLevelPattern: FloatArray?,
-        val neutralColorPoint: FloatArray?
+        val neutralColorPoint: FloatArray?,
+        val captureResult: TotalCaptureResult?,
+        val lensShadingMap: LensShadingMap?
     )
 
     private data class ImageData(
@@ -180,7 +191,15 @@ class RawBurstCaptureManager(context: Context) {
         val rawSize: Size = findMaxRawSize(chars)
             ?: return onError(IllegalStateException("камера $cameraId не отдаёт список размеров RAW_SENSOR"))
 
+        characteristicsStatic = chars
         whiteLevelStatic = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023
+        // Статический black level на случай, если камера не отдаёт динамический в результате.
+        blackLevelStatic = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)?.let { p ->
+            FloatArray(4) { i -> p.getOffsetForIndex(i % 2, i / 2).toFloat() }
+        }
+        lensShadingMapSupported = chars
+            .get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES)
+            ?.contains(CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON.toByte()) == true
         cfaStatic = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0
         colorTransformStatic = try {
             chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1)?.let { colorSpaceTransformToMatrix(it) }
@@ -293,6 +312,13 @@ class RawBurstCaptureManager(context: Context) {
                 addTarget(reader.surface)
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                if (lensShadingMapSupported) {
+                    // Карта виньетирования: нужна и нашему проявщику, и DngCreator (GainMap в DNG).
+                    set(
+                        CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
+                        CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON
+                    )
+                }
             }
             val requests = List(frameCount) { requestBuilder.build() }
             session.captureBurst(requests, captureCallback, handler)
@@ -316,7 +342,12 @@ class RawBurstCaptureManager(context: Context) {
             } catch (e: Exception) {
                 null
             }
-            val meta = FrameMeta(exposure, iso, blackLevel, neutral)
+            val shading = try {
+                result.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP)
+            } catch (e: Exception) {
+                null
+            }
+            val meta = FrameMeta(exposure, iso, blackLevel, neutral, result, shading)
 
             synchronized(this@RawBurstCaptureManager) {
                 val img = pendingImages.remove(ts)
@@ -369,9 +400,12 @@ class RawBurstCaptureManager(context: Context) {
             isoSensitivity = meta.isoSensitivity,
             colorFilterArrangement = cfaStatic,
             whiteLevel = whiteLevelStatic,
-            blackLevelPattern = meta.blackLevelPattern,
+            blackLevelPattern = meta.blackLevelPattern ?: blackLevelStatic,
             colorTransform = colorTransformStatic,
-            neutralColorPoint = meta.neutralColorPoint
+            neutralColorPoint = meta.neutralColorPoint,
+            characteristics = characteristicsStatic,
+            captureResult = meta.captureResult,
+            lensShadingMap = meta.lensShadingMap
         )
         readyFrames.add(frame)
         if (readyFrames.size >= expectedFrameCount && !burstFinished) {
