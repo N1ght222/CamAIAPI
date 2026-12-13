@@ -199,7 +199,7 @@ class RawBurstCaptureManager(context: Context) {
         }
         lensShadingMapSupported = chars
             .get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES)
-            ?.contains(CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON.toByte()) == true
+            ?.contains(CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON) == true
         cfaStatic = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0
         colorTransformStatic = try {
             chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1)?.let { colorSpaceTransformToMatrix(it) }
