@@ -335,18 +335,24 @@ class MainActivity : AppCompatActivity() {
                 var savedUri: Uri? = null
                 if (first != null) {
                     try {
+                        val baseName = "camaiapi_${System.currentTimeMillis()}"
+                        val exif = exifOrientationFor(jpegDeg)
                         val bitmap = SimpleDebayer.toPreviewBitmap(first)
                         saveMessage = if (bitmap != null) {
-                            savedUri = GallerySaver.saveJpeg(
-                                this, bitmap, "camaiapi_${System.currentTimeMillis()}",
-                                exifOrientationFor(jpegDeg)
-                            )
+                            savedUri = GallerySaver.saveJpeg(this, bitmap, baseName, exif)
                             thumb = makeThumb(bitmap, jpegDeg)
-                            if (savedUri != null) "Сохранено в галерею (черновое качество)"
-                            else "Не удалось сохранить в галерею"
+                            if (savedUri != null) "JPEG сохранён в галерею" else "Не удалось сохранить JPEG"
                         } else {
-                            "Демозаик не смог собрать картинку (неожиданный формат пикселей)"
+                            "Проявка не смогла собрать картинку (неожиданный формат пикселей)"
                         }
+                        // DNG — отдельно, чтобы его сбой не ломал JPEG.
+                        val dngUri = try {
+                            GallerySaver.saveDng(this, first, baseName, exif)
+                        } catch (e: Exception) {
+                            null
+                        }
+                        saveMessage += if (dngUri != null) "\nDNG сохранён" else "\nDNG не сохранён"
+                        saveMessage += "\n" + SimpleDebayer.lastReport
                     } catch (e: Exception) {
                         saveMessage = "Ошибка демозаика/сохранения: ${e.message}"
                     }
