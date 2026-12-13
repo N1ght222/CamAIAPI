@@ -1,36 +1,101 @@
 <?xml version="1.0" encoding="utf-8"?>
-<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#000000">
+    android:background="#000000"
+    android:orientation="vertical">
 
-    <com.example.camaiapi.ui.AutoFitTextureView
-        android:id="@+id/previewView"
+    <!-- Верхняя панель: короткий статус по центру -->
+    <FrameLayout
+        android:id="@+id/topBar"
         android:layout_width="match_parent"
-        android:layout_height="match_parent" />
-
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_gravity="bottom"
-        android:orientation="vertical"
-        android:background="#88000000"
-        android:padding="16dp">
+        android:layout_height="56dp">
 
         <TextView
             android:id="@+id/statusText"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
+            android:layout_width="wrap_content"
+            android:layout_height="32dp"
+            android:layout_gravity="center"
+            android:background="@drawable/bg_chip"
+            android:gravity="center"
+            android:paddingStart="14dp"
+            android:paddingEnd="14dp"
+            android:text="Открываю камеру…"
             android:textColor="#FFFFFF"
             android:textSize="13sp" />
+    </FrameLayout>
 
-        <Button
-            android:id="@+id/captureButton"
-            android:layout_width="wrap_content"
+    <!-- Видоискатель 4:3 на всю ширину (высота считается в AutoFitTextureView) -->
+    <FrameLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content">
+
+        <com.example.camaiapi.ui.AutoFitTextureView
+            android:id="@+id/previewView"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content" />
+
+        <TextView
+            android:id="@+id/debugText"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="Снять тестовую серию RAW" />
+            android:layout_gravity="bottom"
+            android:background="#B3000000"
+            android:padding="12dp"
+            android:textColor="#FFFFFF"
+            android:textSize="12sp"
+            android:visibility="gone" />
+    </FrameLayout>
 
-    </LinearLayout>
+    <!-- Нижняя панель: превью последнего снимка | затвор | инфо -->
+    <FrameLayout
+        android:id="@+id/bottomBar"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1">
 
-</FrameLayout>
+        <ImageView
+            android:id="@+id/thumbView"
+            android:layout_width="56dp"
+            android:layout_height="56dp"
+            android:layout_gravity="center_vertical|start"
+            android:layout_marginStart="32dp"
+            android:background="@drawable/bg_thumb"
+            android:contentDescription="Последний снимок"
+            android:padding="2dp"
+            android:scaleType="centerCrop" />
+
+        <FrameLayout
+            android:id="@+id/shutterButton"
+            android:layout_width="80dp"
+            android:layout_height="80dp"
+            android:layout_gravity="center"
+            android:background="@drawable/bg_shutter_outer"
+            android:clickable="true"
+            android:contentDescription="Снять"
+            android:focusable="true">
+
+            <View
+                android:id="@+id/shutterInner"
+                android:layout_width="62dp"
+                android:layout_height="62dp"
+                android:layout_gravity="center"
+                android:background="@drawable/bg_shutter_inner" />
+        </FrameLayout>
+
+        <TextView
+            android:id="@+id/infoButton"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:layout_gravity="center_vertical|end"
+            android:layout_marginEnd="38dp"
+            android:background="@drawable/bg_round_button"
+            android:gravity="center"
+            android:text="i"
+            android:textColor="#FFFFFF"
+            android:textSize="18sp"
+            android:textStyle="bold" />
+    </FrameLayout>
+
+</LinearLayout>
