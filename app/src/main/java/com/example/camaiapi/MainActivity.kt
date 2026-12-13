@@ -163,17 +163,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Поворот + вписывание (БЕЗ обрезки — лишнее место чёрное) потока камеры
-     * под previewView. Собрано по шагам, которые можно проверить логически:
+     * Вписывание (БЕЗ обрезки — лишнее место чёрное) потока камеры под previewView,
+     * БЕЗ поворота: на этом устройстве превью (SurfaceTexture) само уже приходит
+     * правильно развёрнутым — это видно по самым первым скриншотам, ещё до того как
+     * я добавлял сюда какой-либо поворот. Добавление поворота поверх уже верной
+     * картинки и давало эффект "крутит не туда" — он был лишним, а не недостающим.
+     * Поворот остаётся только для EXIF у сохранённого RAW-кадра (exifOrientationFor) —
+     * это отдельный путь данных (сырой буфер напрямую, без HAL-коррекции превью).
      *
-     * 1. TextureView по умолчанию растягивает весь буфер НЕравномерно под
-     *    размеры View, не глядя на реальные пропорции буфера. Сначала это
-     *    растяжение отменяем — возвращаем содержимому его настоящие пропорции.
+     * 1. TextureView по умолчанию растягивает весь буфер НЕравномерно под размеры
+     *    View, не глядя на реальные пропорции буфера. Это растяжение отменяем —
+     *    возвращаем содержимому его настоящие пропорции.
      * 2. Центрируем результат относительно центра View.
-     * 3. Поворачиваем на угол сенсора вокруг центра View.
-     * 4. Равномерно масштабируем, используя МЕНЬШИЙ из двух коэффициентов
-     *    (min, не max) — это даёт "вписать целиком" с чёрными полями, а не
-     *    "заполнить с обрезкой".
+     * 3. Равномерно масштабируем, используя МЕНЬШИЙ из двух коэффициентов (min,
+     *    не max) — это даёт "вписать целиком" с чёрными полями, а не обрезку.
      */
     private fun configureTransform(viewWidth: Int, viewHeight: Int, bufferSize: Size) {
         if (viewWidth <= 0 || viewHeight <= 0) return
@@ -186,12 +189,11 @@ class MainActivity : AppCompatActivity() {
             bufferSize.height.toFloat() / viewHeight
         )
         matrix.postTranslate(cx - bufferSize.width / 2f, cy - bufferSize.height / 2f)
-        matrix.postRotate(sensorRotationDeg.toFloat(), cx, cy)
 
-        val rotated = sensorRotationDeg == 90 || sensorRotationDeg == 270
-        val contentW = if (rotated) bufferSize.height else bufferSize.width
-        val contentH = if (rotated) bufferSize.width else bufferSize.height
-        val fitScale = min(viewWidth.toFloat() / contentW, viewHeight.toFloat() / contentH)
+        val fitScale = min(
+            viewWidth.toFloat() / bufferSize.width,
+            viewHeight.toFloat() / bufferSize.height
+        )
         matrix.postScale(fitScale, fitScale, cx, cy)
 
         previewView.setTransform(matrix)
