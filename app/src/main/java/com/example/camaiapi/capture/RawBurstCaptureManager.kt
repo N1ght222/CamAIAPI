@@ -54,8 +54,16 @@ class RawBurstCaptureManager(context: Context) {
     private var blackLevelStatic: FloatArray? = null
     private var characteristicsStatic: CameraCharacteristics? = null
     private var lensShadingMapSupported = false
+    private var manualSensorSupported = false
+    private var exposureRangeNs: LongRange? = null
+    private var isoRange: IntRange? = null
+    private var minFrameDurationNs = 0L
 
-    private var onBurstResult: ((List<RawFrame>) -> Unit)? = null
+    // Последняя экспозиция автоэкспозиции с превью: от неё считаем план ночной съёмки.
+    @Volatile private var lastAeExposureNs = 0L
+    @Volatile private var lastAeIso = 0
+
+    private var onBurstResult: ((MutableList<RawFrame>) -> Unit)? = null
     private var onBurstError: ((Throwable) -> Unit)? = null
     private var burstFinished = false
 
@@ -76,7 +84,9 @@ class RawBurstCaptureManager(context: Context) {
         /** Нужны для сохранения DNG (DngCreator) и для честной цветопередачи. */
         val characteristics: CameraCharacteristics? = null,
         val captureResult: TotalCaptureResult? = null,
-        val lensShadingMap: LensShadingMap? = null
+        val lensShadingMap: LensShadingMap? = null,
+        /** SENSOR_NOISE_PROFILE: пары (S, O) на канал, дисперсия шума = S * x + O. */
+        val noiseProfile: DoubleArray? = null
     )
 
     private data class FrameMeta(
@@ -85,7 +95,8 @@ class RawBurstCaptureManager(context: Context) {
         val blackLevelPattern: FloatArray?,
         val neutralColorPoint: FloatArray?,
         val captureResult: TotalCaptureResult?,
-        val lensShadingMap: LensShadingMap?
+        val lensShadingMap: LensShadingMap?,
+        val noiseProfile: DoubleArray?
     )
 
     private data class ImageData(
@@ -201,6 +212,17 @@ class RawBurstCaptureManager(context: Context) {
             .get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES)
             ?.contains(CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON) == true
         cfaStatic = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0
+        manualSensorSupported = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+            ?.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) == true
+        exposureRangeNs = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            ?.let { it.lower..it.upper }
+        isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.let { it.lower..it.upper }
+        minFrameDurationNs = try {
+            chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                ?.getOutputMinFrameDuration(ImageFormat.RAW_SENSOR, rawSize) ?: 0L
+        } catch (e: Exception) {
+            0L
+        }
         colorTransformStatic = try {
             chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1)?.let { colorSpaceTransformToMatrix(it) }
         } catch (e: Exception) {
@@ -264,7 +286,7 @@ class RawBurstCaptureManager(context: Context) {
                                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                             }.build()
-                            session.setRepeatingRequest(previewRequest, null, handler)
+                            session.setRepeatingRequest(previewRequest, previewCallback, handler)
                             onOpened()
                         } catch (e: Exception) {
                             onError(e)
@@ -288,7 +310,9 @@ class RawBurstCaptureManager(context: Context) {
      */
     fun captureBurst(
         frameCount: Int,
-        onResult: (List<RawFrame>) -> Unit,
+        exposureTimeNs: Long = 0L,
+        iso: Int = 0,
+        onResult: (MutableList<RawFrame>) -> Unit,
         onError: (Throwable) -> Unit
     ) {
         require(frameCount > 0) { "frameCount должен быть положительным" }
@@ -310,7 +334,16 @@ class RawBurstCaptureManager(context: Context) {
         try {
             val requestBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(reader.surface)
-                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                if (exposureTimeNs > 0L && iso > 0 && manualSensorSupported) {
+                    // Все кадры серии с ОДИНАКОВОЙ экспозицией — иначе их нельзя честно усреднять.
+                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                    set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureTimeNs)
+                    set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                    set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(exposureTimeNs, minFrameDurationNs))
+                } else {
+                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                    set(CaptureRequest.CONTROL_AE_LOCK, true)
+                }
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                 if (lensShadingMapSupported) {
                     // Карта виньетирования: нужна и нашему проявщику, и DngCreator (GainMap в DNG).
@@ -325,6 +358,53 @@ class RawBurstCaptureManager(context: Context) {
         } catch (e: Exception) {
             failBurst(e)
         }
+    }
+
+    private val previewCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+        ) {
+            result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastAeExposureNs = it }
+            result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastAeIso = it }
+        }
+    }
+
+    /** План съёмки серии: выдержка/ISO каждого кадра и число кадров. */
+    class BurstPlan(
+        val exposureNs: Long,
+        val iso: Int,
+        val frames: Int,
+        /** true — кадры снимаются с фиксированной (ручной или заблокированной) экспозицией. */
+        val fixedExposure: Boolean,
+        val note: String
+    )
+
+    /**
+     * Строит план серии по текущей автоэкспозиции превью.
+     * Обычное фото: экспозиция как у превью, 4 кадра для слияния.
+     * Ночь: выдержка до ~4 раз длиннее (но не дольше 125 мс — рука дрожит), ISO ниже настолько же и ещё на +1 EV
+     * светлее; до 10 кадров. Меньше аналогового усиления = меньше шума. [maxFrames] — ограничение по памяти.
+     */
+    fun planBurst(night: Boolean, maxFrames: Int): BurstPlan {
+        val t0 = lastAeExposureNs
+        val iso0 = lastAeIso
+        val frames = (if (night) 10 else 4).coerceAtMost(maxFrames).coerceAtLeast(1)
+        val er = exposureRangeNs
+        val ir = isoRange
+        if (!manualSensorSupported || er == null || ir == null || t0 <= 0L || iso0 <= 0) {
+            return BurstPlan(0L, 0, frames, false,
+                "ручная экспозиция недоступна — экспозиция заблокирована по автоэкспозиции")
+        }
+        val boost = if (night) 2.0 else 1.0
+        val maxNightNs = 125_000_000L
+        val tN = if (night) minOf((t0 * 4), maxNightNs).coerceAtLeast(t0) else t0
+        val tClamped = tN.coerceIn(er.first, er.last)
+        val isoN = (iso0.toDouble() * boost * t0.toDouble() / tClamped.toDouble()).toInt().coerceIn(ir.first, ir.last)
+        return BurstPlan(tClamped, isoN, frames, true,
+            "%d × %.0f мс, ISO %d (превью: %.0f мс, ISO %d)".format(
+                frames, tClamped / 1e6, isoN, t0 / 1e6, iso0))
     }
 
     private val captureCallback = object : CameraCaptureSession.CaptureCallback() {
@@ -347,7 +427,16 @@ class RawBurstCaptureManager(context: Context) {
             } catch (e: Exception) {
                 null
             }
-            val meta = FrameMeta(exposure, iso, blackLevel, neutral, result, shading)
+            val noise = try {
+                result.get(CaptureResult.SENSOR_NOISE_PROFILE)?.let { arr ->
+                    DoubleArray(arr.size * 2).also { out ->
+                        arr.forEachIndexed { i, p -> out[2 * i] = p.first; out[2 * i + 1] = p.second }
+                    }
+                }
+            } catch (e: Exception) {
+                null
+            }
+            val meta = FrameMeta(exposure, iso, blackLevel, neutral, result, shading, noise)
 
             synchronized(this@RawBurstCaptureManager) {
                 val img = pendingImages.remove(ts)
@@ -405,12 +494,14 @@ class RawBurstCaptureManager(context: Context) {
             neutralColorPoint = meta.neutralColorPoint,
             characteristics = characteristicsStatic,
             captureResult = meta.captureResult,
-            lensShadingMap = meta.lensShadingMap
+            lensShadingMap = meta.lensShadingMap,
+            noiseProfile = meta.noiseProfile
         )
         readyFrames.add(frame)
         if (readyFrames.size >= expectedFrameCount && !burstFinished) {
             burstFinished = true
-            val sorted = readyFrames.sortedBy { it.timestampNanos }
+            val sorted = readyFrames.sortedBy { it.timestampNanos }.toMutableList()
+            readyFrames.clear() // дальше кадры принадлежат вызывающему — чтобы он мог освобождать память по ходу
             val cb = onBurstResult
             cb?.invoke(sorted)
         }
