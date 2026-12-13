@@ -151,9 +151,9 @@ class MainActivity : AppCompatActivity() {
             previewSurface = Surface(texture),
             onOpened = {
                 runOnUiThread {
-                    statusText.text = "Камера готова"
                     cameraReady = true
                     captureButton.isEnabled = true
+                    updateReadyStatus()
                 }
             },
             onError = { e ->
@@ -197,6 +197,20 @@ class MainActivity : AppCompatActivity() {
         matrix.postScale(fitScale, fitScale, cx, cy)
 
         previewView.setTransform(matrix)
+
+        // Временная диагностика: чтобы в следующий раз сверяться по точным числам,
+        // а не на глаз по скриншоту. Убрать, когда разберёмся с ориентацией.
+        lastTransformDebug = "окно=${viewWidth}x$viewHeight буфер=${bufferSize.width}x${bufferSize.height} " +
+            "fitScale=${"%.3f".format(fitScale)} sensorOrientation=$sensorRotationDeg"
+        runOnUiThread { updateReadyStatus() }
+    }
+
+    private var lastTransformDebug = ""
+
+    private fun updateReadyStatus() {
+        if (cameraReady) {
+            statusText.text = if (lastTransformDebug.isNotEmpty()) "Камера готова\n$lastTransformDebug" else "Камера готова"
+        }
     }
 
     private fun exifOrientationFor(degrees: Int): Int = when (degrees) {
