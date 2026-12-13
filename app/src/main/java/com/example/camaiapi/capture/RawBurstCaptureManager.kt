@@ -119,14 +119,14 @@ class RawBurstCaptureManager(context: Context) {
             .get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
 
     /**
-     * Какой размер потока превью (SurfaceTexture) выбрать для этой камеры, чтобы
-     * кадрирование совпадало с итоговым RAW-фото. Вызови ДО Surface(texture):
-     * texture.setDefaultBufferSize(size.width, size.height), и только потом
-     * создавай Surface из этой SurfaceTexture.
+     * Какой размер потока превью (SurfaceTexture) выбрать для этой камеры.
+     * [minShortSide] — ширина экрана в пикселях: берём наименьший размер с тем же
+     * соотношением сторон, что и у RAW, у которого короткая сторона не меньше экрана,
+     * чтобы картинку не растягивали (мыло) и не гоняли лишние мегапиксели.
      */
-    fun choosePreviewStreamSize(cameraId: String, rawSize: Size): Size {
+    fun choosePreviewStreamSize(cameraId: String, rawSize: Size, minShortSide: Int): Size {
         val chars = cameraManager.getCameraCharacteristics(cameraId)
-        return choosePreviewSize(chars, rawSize)
+        return choosePreviewSize(chars, rawSize, minShortSide)
     }
 
     private fun findMaxRawSize(chars: CameraCharacteristics): Size? =
@@ -135,24 +135,27 @@ class RawBurstCaptureManager(context: Context) {
             ?.maxByOrNull { it.width.toLong() * it.height }
 
     /**
-     * Выбирает размер превью из того, что отдаёт SurfaceTexture на этой камере:
-     * приоритет — совпадение соотношения сторон с [rawSize] (чтобы кадрирование
-     * в превью совпадало с итоговым фото), среди таких — покрупнее, но не больше
-     * 1920x1080 (чтобы превью не тормозило). Если точного совпадения аспекта нет —
-     * берём любой такого же порядка размера, не подгоняя насильно под чужой аспект.
+     * Приоритет: то же соотношение сторон, что у [rawSize] (кадрирование превью =
+     * кадрированию фото, без обрезки по краям). Среди таких — наименьший, у которого
+     * короткая сторона >= [minShortSide]; если таких нет — самый большой допустимый.
+     * Потолок 1920x1440, чтобы остаться в гарантированных комбинациях потоков
+     * (превью + RAW) и не тормозить.
      */
-    private fun choosePreviewSize(chars: CameraCharacteristics, rawSize: Size): Size {
+    private fun choosePreviewSize(chars: CameraCharacteristics, rawSize: Size, minShortSide: Int): Size {
         val sizes = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             ?.getOutputSizes(android.graphics.SurfaceTexture::class.java)
             ?: return rawSize
         val targetAspect = rawSize.width.toDouble() / rawSize.height
-        val matchingAspect = sizes.filter { s ->
-            kotlin.math.abs(s.width.toDouble() / s.height - targetAspect) < 0.02
+        val sameAspect = sizes.filter { s ->
+            kotlin.math.abs(s.width.toDouble() / s.height - targetAspect) < 0.02 &&
+                s.width <= 1920 && s.height <= 1440
         }
-        val pool = matchingAspect.ifEmpty { sizes.toList() }
-        return pool.filter { it.width.toLong() * it.height <= 1920L * 1080 }
-            .maxByOrNull { it.width.toLong() * it.height }
-            ?: pool.minByOrNull { it.width.toLong() * it.height }
+        val pool = sameAspect.ifEmpty { sizes.filter { it.width <= 1920 && it.height <= 1440 } }
+            .ifEmpty { sizes.toList() }
+        fun Size.shortSide() = minOf(width, height)
+        return pool.filter { it.shortSide() >= minShortSide }
+            .minByOrNull { it.width.toLong() * it.height }
+            ?: pool.maxByOrNull { it.width.toLong() * it.height }
             ?: rawSize
     }
 
