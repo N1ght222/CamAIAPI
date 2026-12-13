@@ -22,7 +22,7 @@ import com.example.camaiapi.capture.RawBurstCaptureManager
 import com.example.camaiapi.process.GallerySaver
 import com.example.camaiapi.process.SimpleDebayer
 import com.example.camaiapi.ui.AutoFitTextureView
-import kotlin.math.min
+import kotlin.math.max
 
 /**
  * Тестовый экран ЭТАПА 1: живое превью с камеры (9:16, обрезка по центру,
@@ -43,10 +43,6 @@ class MainActivity : AppCompatActivity() {
     // картинка повернётся НЕ в ту сторону (например, вверх ногами или зеркально
     // не так) — поменяй это значение на 270 (или -90), это единственное место.
     private var sensorRotationDeg = 90
-
-    // Квадратное окно показа — помещается в экран по ширине, сверху/снизу
-    // недостающее место просто чёрное (как режим 1:1 в обычных камерах).
-    private val targetPreviewAspect = Size(1, 1)
 
     private fun requiredPermissions(): Array<String> =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -79,7 +75,8 @@ class MainActivity : AppCompatActivity() {
         previewView = findViewById(R.id.previewView)
         captureManager = RawBurstCaptureManager(this)
         captureButton.isEnabled = false
-        previewView.setAspectRatio(targetPreviewAspect.width, targetPreviewAspect.height)
+        // Окно теперь во весь экран (см. activity_main.xml) — лишнее по краям
+        // обрезается в configureTransform, а не остаётся чёрными полями.
 
         previewView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
@@ -163,20 +160,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Вписывание (БЕЗ обрезки — лишнее место чёрное) потока камеры под previewView,
-     * БЕЗ поворота: на этом устройстве превью (SurfaceTexture) само уже приходит
-     * правильно развёрнутым — это видно по самым первым скриншотам, ещё до того как
-     * я добавлял сюда какой-либо поворот. Добавление поворота поверх уже верной
-     * картинки и давало эффект "крутит не туда" — он был лишним, а не недостающим.
-     * Поворот остаётся только для EXIF у сохранённого RAW-кадра (exifOrientationFor) —
-     * это отдельный путь данных (сырой буфер напрямую, без HAL-коррекции превью).
+     * Заполнение ВСЕГО окна (во весь экран, БЕЗ чёрных полей) потоком камеры,
+     * с обрезкой лишнего по краям — как в обычных приложениях камеры (сравни
+     * со скриншотами штатной камеры, которые ты присылал). БЕЗ поворота: на
+     * этом устройстве превью (SurfaceTexture) само уже приходит правильно
+     * развёрнутым. Поворот остаётся только для EXIF у сохранённого RAW-кадра
+     * (exifOrientationFor) — это отдельный путь данных, без HAL-коррекции.
      *
      * 1. TextureView по умолчанию растягивает весь буфер НЕравномерно под размеры
      *    View, не глядя на реальные пропорции буфера. Это растяжение отменяем —
      *    возвращаем содержимому его настоящие пропорции.
      * 2. Центрируем результат относительно центра View.
-     * 3. Равномерно масштабируем, используя МЕНЬШИЙ из двух коэффициентов (min,
-     *    не max) — это даёт "вписать целиком" с чёрными полями, а не обрезку.
+     * 3. Равномерно масштабируем, используя БОЛЬШИЙ из двух коэффициентов (max,
+     *    не min) — это даёт "заполнить целиком" с обрезкой лишнего, а не поля.
      */
     private fun configureTransform(viewWidth: Int, viewHeight: Int, bufferSize: Size) {
         if (viewWidth <= 0 || viewHeight <= 0) return
@@ -190,18 +186,18 @@ class MainActivity : AppCompatActivity() {
         )
         matrix.postTranslate(cx - bufferSize.width / 2f, cy - bufferSize.height / 2f)
 
-        val fitScale = min(
+        val fillScale = max(
             viewWidth.toFloat() / bufferSize.width,
             viewHeight.toFloat() / bufferSize.height
         )
-        matrix.postScale(fitScale, fitScale, cx, cy)
+        matrix.postScale(fillScale, fillScale, cx, cy)
 
         previewView.setTransform(matrix)
 
         // Временная диагностика: чтобы в следующий раз сверяться по точным числам,
         // а не на глаз по скриншоту. Убрать, когда разберёмся с ориентацией.
         lastTransformDebug = "окно=${viewWidth}x$viewHeight буфер=${bufferSize.width}x${bufferSize.height} " +
-            "fitScale=${"%.3f".format(fitScale)} sensorOrientation=$sensorRotationDeg"
+            "fillScale=${"%.3f".format(fillScale)} sensorOrientation=$sensorRotationDeg"
         runOnUiThread { updateReadyStatus() }
     }
 
