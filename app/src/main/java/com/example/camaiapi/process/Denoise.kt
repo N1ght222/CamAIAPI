@@ -71,7 +71,8 @@ object Denoise {
             exp(-(dx * dx + dy * dy) / (2f * ss * ss))
         }
         val lut = FloatArray(257) { exp(-0.5f * it / 32f) } // exp(-u/2), u = (Δ/порог)^2, шаг 1/32
-        for (yy in 0 until h) {
+        Parallel.forRange(h) { from, until ->
+        for (yy in from until until) {
             for (xx in 0 until w) {
                 val ic = yy * w + xx
                 val c = y[ic]
@@ -94,6 +95,7 @@ object Denoise {
                 }
                 out[ic] = sum / wsum // центр всегда даёт вес > 0
             }
+        }
         }
         return out
     }
@@ -127,7 +129,8 @@ object Denoise {
         val yc = FloatArray(cw * ch)
         val crc = FloatArray(cw * ch)
         val cbc = FloatArray(cw * ch)
-        for (by in 0 until ch) for (bx in 0 until cw) {
+        Parallel.forRange(ch) { from, until ->
+        for (by in from until until) for (bx in 0 until cw) {
             var sy = 0f; var sr = 0f; var sb = 0f; var n = 0
             for (dy in 0 until 4) {
                 val y = by * 4 + dy
@@ -145,6 +148,7 @@ object Denoise {
             val k = by * cw + bx
             yc[k] = sy / n; crc[k] = sr / n; cbc[k] = sb / n
         }
+        }
         val radius = 3
         val side = 2 * radius + 1
         val spatial = FloatArray(side * side) { k ->
@@ -154,7 +158,8 @@ object Denoise {
         }
         val ocr = FloatArray(cw * ch)
         val ocb = FloatArray(cw * ch)
-        for (by in 0 until ch) for (bx in 0 until cw) {
+        Parallel.forRange(ch) { from, until ->
+        for (by in from until until) for (bx in 0 until cw) {
             val kc = by * cw + bx
             val c = yc[kc]
             // допуск по яркости: 15% от неё + несколько σ шума (после усреднения 4x4 шум в 4 раза меньше)
@@ -172,6 +177,7 @@ object Denoise {
                 }
             }
             ocr[kc] = sr / ws; ocb[kc] = sb / ws
+        }
         }
         return CoarseChroma(cw, ch, ocr, ocb, w, h)
     }

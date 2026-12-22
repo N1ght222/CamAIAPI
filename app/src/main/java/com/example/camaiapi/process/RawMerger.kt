@@ -1,6 +1,7 @@
 package com.example.camaiapi.process
 
 import com.example.camaiapi.capture.RawBurstCaptureManager.RawFrame
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.max
@@ -40,15 +41,7 @@ object RawMerger {
      */
     fun merge(frames: MutableList<RawFrame>, maxFrames: Int = Int.MAX_VALUE): Result {
         require(frames.isNotEmpty()) { "нет кадров" }
-        var refIdx = 0
-        if (frames.size > 1) {
-            var best = -1.0
-            for ((i, f) in frames.withIndex()) {
-                val s = sharpness(RawReader(f))
-                if (s > best) { best = s; refIdx = i }
-            }
-        }
-        val ref = frames.removeAt(refIdx)
+        val ref = frames.removeAt(sharpestIndex(frames))
         while (frames.size > maxFrames - 1 && frames.isNotEmpty()) frames.removeAt(frames.lastIndex)
 
         val refR = RawReader(ref)
@@ -56,10 +49,12 @@ object RawMerger {
         val qh = refR.qh
         val acc = FloatArray(qw * qh * 4)
         val wsum = FloatArray(qw * qh)
-        for (by in 0 until qh) for (bx in 0 until qw) {
-            val i = by * qw + bx
-            for (c in 0 until 4) acc[i * 4 + c] = refR.read(c, bx, by)
-            wsum[i] = 1f
+        Parallel.forRange(qh) { from, until ->
+            for (by in from until until) for (bx in 0 until qw) {
+                val i = by * qw + bx
+                for (c in 0 until 4) acc[i * 4 + c] = refR.read(c, bx, by)
+                wsum[i] = 1f
+            }
         }
 
         val noise = noiseModel(ref, refR)
@@ -79,9 +74,11 @@ object RawMerger {
                 used++
             }
         }
-        for (i in 0 until qw * qh) {
-            val inv = 1f / wsum[i]
-            for (c in 0 until 4) acc[i * 4 + c] *= inv
+        Parallel.forRange(qh) { from, until ->
+            for (i in from * qw until until * qw) {
+                val inv = 1f / wsum[i]
+                for (c in 0 until 4) acc[i * 4 + c] *= inv
+            }
         }
         val rej = if (used > 1) 100.0 * rejected / ((used - 1).toDouble() * qw * qh) else 0.0
         val shift = if (shiftN > 0) shiftSum / shiftN else 0.0
@@ -93,11 +90,25 @@ object RawMerger {
 
     // ---------- вспомогательное ----------
 
+    /** Номер самого резкого кадра серии (0, если кадр один или список пуст). */
+    fun sharpestIndex(frames: List<RawFrame>): Int {
+        if (frames.size < 2) return 0
+        val score = DoubleArray(frames.size)
+        Parallel.forRange(frames.size) { from, until ->
+            for (i in from until until) score[i] = sharpness(RawReader(frames[i]))
+        }
+        var best = 0
+        for (i in score.indices) if (score[i] > score[best]) best = i
+        return best
+    }
+
     private fun grayOf(r: RawReader): Gray {
         val d = FloatArray(r.qw * r.qh)
-        var i = 0
-        for (by in 0 until r.qh) for (bx in 0 until r.qw) {
-            d[i++] = (r.read(0, bx, by) + r.read(1, bx, by) + r.read(2, bx, by) + r.read(3, bx, by)) * 0.25f
+        Parallel.forRange(r.qh) { from, until ->
+            for (by in from until until) for (bx in 0 until r.qw) {
+                d[by * r.qw + bx] =
+                    (r.read(0, bx, by) + r.read(1, bx, by) + r.read(2, bx, by) + r.read(3, bx, by)) * 0.25f
+            }
         }
         return Gray(r.qw, r.qh, d)
     }
@@ -117,13 +128,15 @@ object RawMerger {
         val w2 = (g.w + 1) / 2
         val h2 = (g.h + 1) / 2
         val d = FloatArray(w2 * h2)
-        for (y in 0 until h2) {
+        Parallel.forRange(h2) { from, until ->
+            for (y in from until until) {
             val y0 = 2 * y
             val y1 = min(2 * y + 1, g.h - 1)
             for (x in 0 until w2) {
                 val x0 = 2 * x
                 val x1 = min(2 * x + 1, g.w - 1)
                 d[y * w2 + x] = (g.d[y0 * g.w + x0] + g.d[y0 * g.w + x1] + g.d[y1 * g.w + x0] + g.d[y1 * g.w + x1]) * 0.25f
+            }
             }
         }
         return Gray(w2, h2, d)
@@ -216,14 +229,19 @@ object RawMerger {
             val ndx = IntArray(tx * ty)
             val ndy = IntArray(tx * ty)
             val radius = if (lvl == LEVELS - 1) 4 else 2
-            for (j in 0 until ty) for (i in 0 until tx) {
+            val pdx = prevDx
+            val pdy = prevDy
+            val ptx = prevTx
+            val pty = prevTy
+            Parallel.forRange(ty) { from, until ->
+            for (j in from until until) for (i in 0 until tx) {
                 var px = 0
                 var py = 0
-                if (prevDx != null && prevDy != null) {
-                    val pi = min(i / 2, prevTx - 1)
-                    val pj = min(j / 2, prevTy - 1)
-                    px = prevDx[pj * prevTx + pi] * 2
-                    py = prevDy[pj * prevTx + pi] * 2
+                if (pdx != null && pdy != null) {
+                    val pi = min(i / 2, ptx - 1)
+                    val pj = min(j / 2, pty - 1)
+                    px = pdx[pj * ptx + pi] * 2
+                    py = pdy[pj * ptx + pi] * 2
                 }
                 val x0 = i * TILE
                 val y0 = j * TILE
@@ -239,6 +257,7 @@ object RawMerger {
                 ndx[j * tx + i] = bx
                 ndy[j * tx + i] = by
             }
+            }
             prevDx = ndx; prevDy = ndy; prevTx = tx; prevTy = ty
             lastTx = tx; lastTy = ty
         }
@@ -249,8 +268,10 @@ object RawMerger {
         val fdy = FloatArray(lastTx * lastTy)
         val idx = prevDx!!
         val idy = prevDy!!
-        for (j in 0 until lastTy) for (i in 0 until lastTx) {
-            val k = j * lastTx + i
+        val fineTx = lastTx
+        Parallel.forRange(lastTy) { from, until ->
+        for (j in from until until) for (i in 0 until fineTx) {
+            val k = j * fineTx + i
             val bx = idx[k]
             val by = idy[k]
             val x0 = i * TILE
@@ -269,6 +290,7 @@ object RawMerger {
             val sy = if (dyd > 1e-9f) (0.5f * (ym - yp) / dyd).coerceIn(-0.5f, 0.5f) else 0f
             fdx[k] = bx + sx
             fdy[k] = by + sy
+        }
         }
         return Field(lastTx, lastTy, fdx, fdy)
     }
@@ -291,11 +313,13 @@ object RawMerger {
             colI1[x] = min(i0 + 1, field.tx - 1)
             colT[x] = if (fx < 0f) 0f else (fx - floor(fx)).let { if (i0 >= field.tx - 1) 0f else it }
         }
+        val total = AtomicLong()
+        val ns2 = noise.scale2
+        Parallel.forRange(qh) { from, until ->
         val rv = FloatArray(4)
         val cv = FloatArray(4)
         var rejected = 0L
-        val ns2 = noise.scale2
-        for (y in 0 until qh) {
+        for (y in from until until) {
             val fy = (y - (TILE - 1) / 2f) / TILE
             val j0 = floor(fy).toInt().coerceIn(0, field.ty - 1)
             val j1 = min(j0 + 1, field.ty - 1)
@@ -312,10 +336,8 @@ object RawMerger {
                 val sy = y + dy
                 // за краем кадра данных нет — не размазываем крайние пиксели, просто не берём этот кадр
                 if (sx < 0f || sy < 0f || sx > qw - 1f || sy > qh - 1f) { rejected++; continue }
-                for (c in 0 until 4) {
-                    rv[c] = ref.read(c, x, y)
-                    cv[c] = cur.readBilinear(c, sx, sy)
-                }
+                for (c in 0 until 4) rv[c] = ref.read(c, x, y)
+                cur.sample4(sx, sy, cv)
                 // ошибка выравнивания пропорциональна градиенту опорного кадра
                 val gx = (ref.read(1, x + 1, y) - ref.read(1, x - 1, y)) * 0.5f
                 val gy = (ref.read(1, x, y + 1) - ref.read(1, x, y - 1)) * 0.5f
@@ -340,6 +362,8 @@ object RawMerger {
                 }
             }
         }
-        return rejected
+        total.addAndGet(rejected)
+        }
+        return total.get()
     }
 }

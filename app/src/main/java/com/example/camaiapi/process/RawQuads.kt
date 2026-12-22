@@ -1,7 +1,6 @@
 package com.example.camaiapi.process
 
 import com.example.camaiapi.capture.RawBurstCaptureManager.RawFrame
-import kotlin.math.floor
 
 internal class CfaOffsets(
     val rDx: Int, val rDy: Int,
@@ -49,24 +48,33 @@ internal class RawReader(private val f: RawFrame) {
         }
     }
 
+    private fun at(o: Int): Int =
+        (data[o].toInt() and 0xFF) or ((data[o + 1].toInt() and 0xFF) shl 8)
+
     fun read(c: Int, bx: Int, by: Int): Float {
         val x = bx.coerceIn(0, qw - 1) * 2 + cdx[c]
         val y = by.coerceIn(0, qh - 1) * 2 + cdy[c]
-        val o = y * stride + x * 2
-        val v = (data[o].toInt() and 0xFF) or ((data[o + 1].toInt() and 0xFF) shl 8)
-        return (v - black[c]) * invRange[c]
+        return (at(y * stride + x * 2) - black[c]) * invRange[c]
     }
 
-    fun readBilinear(c: Int, fx: Float, fy: Float): Float {
-        val x0 = floor(fx).toInt()
-        val y0 = floor(fy).toInt()
+    /**
+     * Билинейная выборка сразу всех 4 каналов в [out]. Требует 0 <= fx <= qw-1 и 0 <= fy <= qh-1:
+     * без проверок на каждый отсчёт это в разы быстрее четырёх отдельных выборок.
+     */
+    fun sample4(fx: Float, fy: Float, out: FloatArray) {
+        val x0 = fx.toInt()
+        val y0 = fy.toInt()
         val tx = fx - x0
         val ty = fy - y0
-        val a = read(c, x0, y0)
-        val b = read(c, x0 + 1, y0)
-        val cc = read(c, x0, y0 + 1)
-        val d = read(c, x0 + 1, y0 + 1)
-        return (a * (1 - tx) + b * tx) * (1 - ty) + (cc * (1 - tx) + d * tx) * ty
+        val right = if (x0 < qw - 1) 4 else 0
+        val down = if (y0 < qh - 1) 2 * stride else 0
+        val base = y0 * 2 * stride + x0 * 4
+        for (c in 0 until 4) {
+            val o = base + cdy[c] * stride + cdx[c] * 2
+            val top = at(o) * (1 - tx) + at(o + right) * tx
+            val bottom = at(o + down) * (1 - tx) + at(o + down + right) * tx
+            out[c] = (top * (1 - ty) + bottom * ty - black[c]) * invRange[c]
+        }
     }
 
     fun toQuadImage(): QuadImage {

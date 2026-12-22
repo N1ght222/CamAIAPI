@@ -22,15 +22,15 @@ object SimpleDebayer {
     class Options(
         /** Ночной режим: сильнее подтяжка теней и сильнее шумодав. */
         val night: Boolean = false,
-        val denoise: Boolean = true
+        val denoise: Boolean = true,
+        /** Минимальная подтяжка: компенсирует намеренный недосвет серии (защита светов). */
+        val minGain: Float = 1f
     )
 
     /** Краткий отчёт о последней проявке — показываем в окне «i». */
     @Volatile
     var lastReport: String = ""
         private set
-
-    private const val WHITE_POINT = 4.0
 
     private fun toMatrix(t: ColorSpaceTransform?): DoubleArray? {
         if (t == null) return null
@@ -133,7 +133,8 @@ object SimpleDebayer {
         // --- линейный sRGB со знаком + яркость ---
         val lin = FloatArray(n * 3)
         val yp = FloatArray(n)
-        for (by in 0 until h) {
+        Parallel.forRange(h) { from, until ->
+        for (by in from until until) {
             val v = by * invH
             for (bx in 0 until w) {
                 val i = by * w + bx
@@ -160,14 +161,17 @@ object SimpleDebayer {
                 yp[i] = 0.2126f * lin[o] + 0.7152f * lin[o + 1] + 0.0722f * lin[o + 2]
             }
         }
+        }
 
         // --- шумодав ---
         var yd = yp
         var chroma: Denoise.CoarseChroma? = null
+        var sigmaLut: FloatArray? = null
         if (opt.denoise) {
             val sigma = Denoise.estimateSigma(yp, w, h)
             yd = Denoise.lumaBilateral(yp, w, h, sigma, if (opt.night) 3 else 2, if (opt.night) 1.7f else 1.4f)
             chroma = Denoise.chromaCoarse(lin, yp, yd, w, h, sigma)
+            sigmaLut = sigma
             report.append("Шум σ: тени %.4f, середина %.4f, света %.4f\n".format(
                 Denoise.sigmaAt(sigma, 0.005f), Denoise.sigmaAt(sigma, 0.05f), Denoise.sigmaAt(sigma, 0.4f)))
         }
@@ -182,7 +186,7 @@ object SimpleDebayer {
             cnt++
         }
         val logAvg = exp(logSum / cnt.coerceAtLeast(1))
-        val gain = (targetLogAvg / logAvg).coerceIn(1.0, maxGain).toFloat()
+        val gain = (targetLogAvg / logAvg).coerceIn(opt.minGain.toDouble(), maxGain).toFloat()
         report.append("Экспозиция: +%.1f EV".format(ln(gain.toDouble()) / ln(2.0)))
         lastReport = report.toString()
 
@@ -197,35 +201,86 @@ object SimpleDebayer {
             return t * t * (3f - 2f * t)
         }
 
-        // --- сборка: яркость после шумодава + цвет, тоновая кривая, гамма ---
-        val wp2 = (WHITE_POINT * WHITE_POINT).toFloat()
-        val pixels = IntArray(n)
-        val cs = FloatArray(2)
-        for (by in 0 until h) {
-            for (bx in 0 until w) {
-                val i = by * w + bx
-                val yo = yp[i]
-                val ydn = yd[i]
-                var cr = lin[i * 3] - yo
-                var cb = lin[i * 3 + 2] - yo
-                if (chroma != null) {
-                    chroma.sample(bx, by, cs)
-                    // в тенях цвет берём из размытого, в светах оставляем мелкие цветные детали
-                    val a = ((ydn - 0.04f) / 0.25f).coerceIn(0f, 1f) * 0.85f
-                    cr = cs[0] + a * (cr - cs[0])
-                    cb = cs[1] + a * (cb - cs[1])
+        // --- локальный тонмаппинг: тёмные области поднимаем, яркие прижимаем ---
+        val cell = 16
+        val gw = (w + cell - 1) / cell
+        val gh = (h + cell - 1) / cell
+        var base = FloatArray(gw * gh)
+        for (gy in 0 until gh) for (gx in 0 until gw) {
+            var sum = 0f
+            var num = 0
+            for (y in gy * cell until minOf((gy + 1) * cell, h) step 2) {
+                for (x in gx * cell until minOf((gx + 1) * cell, w) step 2) {
+                    sum += max(yd[y * w + x], 0f); num++
                 }
-                val y2 = ydn * gain
-                val sat = 0.6f + 0.4f * smooth(0.005f, 0.06f, y2)
-                cr *= sat; cb *= sat
-                val r2 = ydn + cr
-                val b2 = ydn + cb
-                val g2 = (ydn - 0.2126f * r2 - 0.0722f * b2) / 0.7152f
-                val k = if (ydn > 1e-6f) {
-                    val l = ydn * gain
-                    l * (1f + l / wp2) / (1f + l) / ydn
-                } else 0f
-                pixels[i] = (0xFF shl 24) or (enc(r2 * k) shl 16) or (enc(g2 * k) shl 8) or enc(b2 * k)
+            }
+            base[gy * gw + gx] = sum / num.coerceAtLeast(1)
+        }
+        repeat(2) { // широкое размытие, чтобы не было ореолов вокруг контуров
+            val src = base
+            base = FloatArray(gw * gh) { k ->
+                var sum = 0f
+                for (dy in -1..1) for (dx in -1..1) {
+                    sum += src[(k / gw + dy).coerceIn(0, gh - 1) * gw + (k % gw + dx).coerceIn(0, gw - 1)]
+                }
+                sum / 9f
+            }
+        }
+        val local = ShadeGrid(gw, gh, FloatArray(gw * gh) { k ->
+            (targetLogAvg.toFloat() / (base[k] * gain + 0.005f)).pow(0.25f).coerceIn(0.75f, 1.6f)
+        })
+
+        // --- сборка: яркость после шумодава + резкость + цвет, тоновая кривая, гамма ---
+        val pixels = IntArray(n)
+        val ydF = yd
+        val chromaF = chroma
+        val sigmaF = sigmaLut
+        Parallel.forRange(h) { from, until ->
+            val cs = FloatArray(2)
+            for (by in from until until) {
+                for (bx in 0 until w) {
+                    val i = by * w + bx
+                    val yo = yp[i]
+                    val ydn = ydF[i]
+                    var cr = lin[i * 3] - yo
+                    var cb = lin[i * 3 + 2] - yo
+                    if (chromaF != null) {
+                        chromaF.sample(bx, by, cs)
+                        // в тенях цвет берём из размытого, в светах оставляем мелкие цветные детали
+                        val a = ((ydn - 0.04f) / 0.25f).coerceIn(0f, 1f) * 0.85f
+                        cr = cs[0] + a * (cr - cs[0])
+                        cb = cs[1] + a * (cb - cs[1])
+                    }
+
+                    // резкость только для деталей сильнее шума (мягкий порог), с ограничением ореолов
+                    var ysh = ydn
+                    if (sigmaF != null && bx > 0 && by > 0 && bx < w - 1 && by < h - 1) {
+                        val mean = (ydF[i - w - 1] + ydF[i - w] + ydF[i - w + 1] +
+                            ydF[i - 1] + ydn + ydF[i + 1] +
+                            ydF[i + w - 1] + ydF[i + w] + ydF[i + w + 1]) / 9f
+                        val diff = ydn - mean
+                        val thr = 0.5f * Denoise.sigmaAt(sigmaF, ydn)
+                        val detail = diff - diff.coerceIn(-thr, thr)
+                        val limit = 0.15f * max(ydn, 0f) + 0.005f
+                        ysh = max(ydn + (0.7f * detail).coerceIn(-limit, limit), 0f)
+                    }
+
+                    var lg = local.at(bx * invW, by * invH)
+                    // пересвеченное оставляем белым, а не серым
+                    if (lg < 1f) lg += (1f - lg) * smooth(0.6f, 1f, ydn)
+
+                    val total = gain * lg
+                    val l = max(ydn, 0f) * total
+                    val sat = 1.08f * (0.6f + 0.4f * smooth(0.005f, 0.06f, ydn * gain))
+                    cr *= sat; cb *= sat
+                    val r2 = ysh + cr
+                    val b2 = ysh + cb
+                    val g2 = (ysh - 0.2126f * r2 - 0.0722f * b2) / 0.7152f
+                    // белая точка = максимум после усиления: пересвет сенсора даёт чистый белый
+                    val white = max(total, 1f)
+                    val k = if (ydn > 1e-6f) l * (1f + l / (white * white)) / (1f + l) / ydn else 0f
+                    pixels[i] = (0xFF shl 24) or (enc(r2 * k) shl 16) or (enc(g2 * k) shl 8) or enc(b2 * k)
+                }
             }
         }
         return Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
