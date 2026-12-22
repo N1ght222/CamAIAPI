@@ -2,6 +2,7 @@ package com.example.camaiapi
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -30,6 +31,7 @@ import androidx.exifinterface.media.ExifInterface
 import com.example.camaiapi.capture.RawBurstCaptureManager
 import com.example.camaiapi.capture.RawBurstCaptureManager.RawFrame
 import com.example.camaiapi.process.GallerySaver
+import com.example.camaiapi.process.Parallel
 import com.example.camaiapi.process.SimpleDebayer
 import com.example.camaiapi.ui.AutoFitTextureView
 import com.example.camaiapi.process.RawMerger
@@ -45,6 +47,15 @@ import kotlin.math.max
  * поворота телефона записывается в EXIF снимка. Так и делает gcam.
  */
 class MainActivity : AppCompatActivity() {
+
+    private enum class SaveFormat(val label: String, val jpg: Boolean, val raw: Boolean) {
+        RAW_JPG("RAW+JPG", true, true),
+        RAW_ONLY("RAW", false, true),
+        JPG_ONLY("JPG", true, false)
+    }
+
+    private var saveFormat = SaveFormat.RAW_JPG
+    private lateinit var formatButton: TextView
 
     private lateinit var root: View
     private lateinit var topBar: View
@@ -134,6 +145,16 @@ class MainActivity : AppCompatActivity() {
         modePhoto.setOnClickListener { setNightMode(false) }
         modeNight.setOnClickListener { setNightMode(true) }
         setNightMode(false)
+        formatButton = findViewById(R.id.formatButton)
+        val stored = getPreferences(MODE_PRIVATE).getString("format", null)
+        saveFormat = SaveFormat.values().firstOrNull { it.name == stored } ?: SaveFormat.RAW_JPG
+        formatButton.text = saveFormat.label
+        formatButton.setOnClickListener {
+            val all = SaveFormat.values()
+            saveFormat = all[(saveFormat.ordinal + 1) % all.size]
+            formatButton.text = saveFormat.label
+            getPreferences(MODE_PRIVATE).edit().putString("format", saveFormat.name).apply()
+        }
         captureManager = RawBurstCaptureManager(this)
         setShutterEnabled(false)
 
@@ -187,10 +208,15 @@ class MainActivity : AppCompatActivity() {
         }
         thumbView.setOnClickListener {
             lastSavedUri?.let { uri ->
-                startActivity(
-                    Intent(Intent.ACTION_VIEW).setDataAndType(uri, "image/jpeg")
-                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                )
+                try {
+                    startActivity(
+                        Intent(Intent.ACTION_VIEW)
+                            .setDataAndType(uri, contentResolver.getType(uri) ?: "image/*")
+                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    )
+                } catch (e: ActivityNotFoundException) {
+                    statusText.text = "Нет приложения для этого файла"
+                }
             }
         }
     }
@@ -357,14 +383,21 @@ class MainActivity : AppCompatActivity() {
     private fun runCapture() {
         val night = nightMode
         val jpegDeg = jpegOrientation() // фиксируем угол в момент нажатия
-        val plan = captureManager.planBurst(night, maxFramesForMemory())
+        val format = saveFormat
+        // Только RAW: слияния нет, хватит 3 кадров, чтобы выбрать самый резкий.
+        val maxFrames = if (format.jpg) maxFramesForMemory() else minOf(3, maxFramesForMemory())
+        val plan = captureManager.planBurst(night, maxFrames, protectHighlights = format.jpg)
+        // Для режима «только RAW» миниатюру берём из видоискателя.
+        val previewThumb = if (format.jpg) null else previewView.getBitmap(192, 256)?.let {
+            makeThumb(it, deviceOrientation)
+        }
         statusText.text = if (night) "Ночь: держи телефон неподвижно…" else "Снимаю серию…"
         setShutterEnabled(false)
         captureManager.captureBurst(
             frameCount = plan.frames,
             exposureTimeNs = plan.exposureNs,
             iso = plan.iso,
-            onResult = { frames -> processor.execute { processBurst(frames, plan, night, jpegDeg) } },
+            onResult = { frames -> processor.execute { processBurst(frames, plan, night, jpegDeg, format, previewThumb) } },
             onError = { e ->
                 runOnUiThread {
                     statusText.text = "Ошибка съёмки"
@@ -381,7 +414,9 @@ class MainActivity : AppCompatActivity() {
         frames: MutableList<RawFrame>,
         plan: RawBurstCaptureManager.BurstPlan,
         night: Boolean,
-        jpegDeg: Int
+        jpegDeg: Int,
+        format: SaveFormat,
+        previewThumb: Bitmap?
     ) {
         runOnUiThread { statusText.text = "Обработка…" }
         val info = StringBuilder()
@@ -392,7 +427,11 @@ class MainActivity : AppCompatActivity() {
         try {
             val count = frames.size
             val firstFrame = frames.firstOrNull() // запасной вариант, если слияние не вместится в память
-            if (count >= 2) {
+            if (!format.jpg) {
+                // только RAW: проявка не нужна, берём самый резкий кадр
+                ref = frames.getOrNull(RawMerger.sharpestIndex(frames))
+                frames.clear()
+            } else if (count >= 2) {
                 val merged = try {
                     RawMerger.merge(frames, count)
                 } catch (oom: OutOfMemoryError) {
@@ -401,10 +440,14 @@ class MainActivity : AppCompatActivity() {
                 if (merged != null) {
                     ref = merged.ref
                     info.append(merged.report).append('\n')
-                    bitmap = SimpleDebayer.develop(merged.image, merged.ref, SimpleDebayer.Options(night = night))
+                    info.append("Слияние: %.1f с\n".format((System.currentTimeMillis() - t0) / 1000.0))
+                    bitmap = SimpleDebayer.develop(
+                        merged.image, merged.ref,
+                        SimpleDebayer.Options(night = night, minGain = plan.minGain)
+                    )
                 }
             }
-            if (bitmap == null) {
+            if (format.jpg && bitmap == null) {
                 // одиночный кадр (или слияние не вместилось в память)
                 val one = ref ?: firstFrame
                 if (one != null) {
@@ -420,30 +463,43 @@ class MainActivity : AppCompatActivity() {
             info.append("Ошибка обработки: ${e.message}\n")
         }
 
-        var savedUri: Uri? = null
+        var jpegUri: Uri? = null
+        var dngUri: Uri? = null
         var thumb: Bitmap? = null
         val r = ref
         val bmp = bitmap
-        if (r != null && bmp != null) {
-            try {
-                val baseName = "camaiapi_${System.currentTimeMillis()}"
-                val exif = exifOrientationFor(jpegDeg)
-                savedUri = GallerySaver.saveJpeg(this, bmp, baseName, exif)
-                thumb = makeThumb(bmp, jpegDeg)
-                info.append(if (savedUri != null) "JPEG сохранён в галерею\n" else "Не удалось сохранить JPEG\n")
-                // DNG опорного кадра — отдельно, чтобы его сбой не ломал JPEG.
-                val dngUri = try { GallerySaver.saveDng(this, r, baseName, exif) } catch (e: Exception) { null }
-                info.append(if (dngUri != null) "DNG (опорный кадр) сохранён\n" else "DNG не сохранён\n")
-            } catch (e: Exception) {
-                info.append("Ошибка сохранения: ${e.message}\n")
+        if (r != null) {
+            val baseName = "camaiapi_${System.currentTimeMillis()}"
+            val exif = exifOrientationFor(jpegDeg)
+            if (format.jpg && bmp != null) {
+                try {
+                    jpegUri = GallerySaver.saveJpeg(this, bmp, baseName, exif)
+                    thumb = makeThumb(bmp, jpegDeg)
+                } catch (e: Exception) {
+                    info.append("Ошибка JPEG: ${e.message}\n")
+                }
+                info.append(if (jpegUri != null) "JPEG сохранён в галерею\n" else "Не удалось сохранить JPEG\n")
+                info.append(SimpleDebayer.lastReport).append('\n')
             }
-            info.append(SimpleDebayer.lastReport).append('\n')
+            if (format.raw) {
+                // DNG опорного кадра — отдельно, чтобы его сбой не ломал JPEG.
+                dngUri = try { GallerySaver.saveDng(this, r, baseName, exif) } catch (e: Exception) { null }
+                info.append(if (dngUri != null) "DNG (опорный кадр) сохранён\n" else "DNG не сохранён\n")
+                if (thumb == null && dngUri != null) thumb = previewThumb
+            }
         }
-        info.append("Время обработки: %.1f с".format((System.currentTimeMillis() - t0) / 1000.0))
+        info.append("Время обработки: %.1f с, потоков: %d".format(
+            (System.currentTimeMillis() - t0) / 1000.0, Parallel.threads))
 
+        val savedUri = jpegUri ?: dngUri
+        val complete = (!format.jpg || jpegUri != null) && (!format.raw || dngUri != null)
         runOnUiThread {
             lastCaptureInfo = info.toString()
-            statusText.text = if (savedUri != null) "Сохранено ✓" else "Ошибка обработки"
+            statusText.text = when {
+                complete -> "Сохранено ✓ ${format.label}"
+                savedUri != null -> "Сохранено частично (см. i)"
+                else -> "Ошибка обработки"
+            }
             if (savedUri != null) lastSavedUri = savedUri
             if (thumb != null) thumbView.setImageBitmap(thumb)
             setShutterEnabled(true)
