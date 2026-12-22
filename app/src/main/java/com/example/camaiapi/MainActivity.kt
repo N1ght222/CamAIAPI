@@ -13,6 +13,8 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Size
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.widget.SeekBar
 import android.view.OrientationEventListener
 import android.view.Surface
 import android.view.TextureView
@@ -31,12 +33,16 @@ import androidx.exifinterface.media.ExifInterface
 import com.example.camaiapi.capture.RawBurstCaptureManager
 import com.example.camaiapi.capture.RawBurstCaptureManager.RawFrame
 import com.example.camaiapi.process.GallerySaver
+import com.example.camaiapi.process.NeuralUpscaler
 import com.example.camaiapi.process.Parallel
 import com.example.camaiapi.process.SimpleDebayer
 import com.example.camaiapi.ui.AutoFitTextureView
 import com.example.camaiapi.process.RawMerger
 import java.util.concurrent.Executors
+import kotlin.math.ln
 import kotlin.math.max
+import kotlin.math.pow
+import kotlin.math.roundToInt
 
 /**
  * Экран камеры: видоискатель 4:3 на всю ширину (как в gcam), снизу затвор,
@@ -56,6 +62,9 @@ class MainActivity : AppCompatActivity() {
 
     private var saveFormat = SaveFormat.RAW_JPG
     private lateinit var formatButton: TextView
+    private lateinit var zoomText: TextView
+    private lateinit var zoomSeek: SeekBar
+    private var zoom = 1f
 
     private lateinit var root: View
     private lateinit var topBar: View
@@ -156,6 +165,7 @@ class MainActivity : AppCompatActivity() {
             getPreferences(MODE_PRIVATE).edit().putString("format", saveFormat.name).apply()
         }
         captureManager = RawBurstCaptureManager(this)
+        setupZoom()
         setShutterEnabled(false)
 
         // Отступы под вырез/жестовую панель.
@@ -219,6 +229,68 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupZoom() {
+        zoomText = findViewById(R.id.zoomText)
+        zoomSeek = findViewById(R.id.zoomSeek)
+        zoomSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
+                // логарифмическая шкала 1×…100×: малые зумы выбирать так же удобно, как большие
+                if (fromUser) applyZoom(100f.pow(progress / 1000f), moveBar = false)
+            }
+            override fun onStartTrackingTouch(bar: SeekBar) {}
+            override fun onStopTrackingTouch(bar: SeekBar) {}
+        })
+        zoomText.setOnClickListener {
+            applyZoom(floatArrayOf(2f, 5f, 10f, 30f, 100f).firstOrNull { it > zoom + 0.05f } ?: 1f)
+        }
+        val pinch = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                applyZoom(zoom * detector.scaleFactor)
+                return true
+            }
+        })
+        previewView.setOnTouchListener { _, e -> pinch.onTouchEvent(e); true }
+    }
+
+    private fun applyZoom(value: Float, moveBar: Boolean = true) {
+        zoom = value.coerceIn(1f, 100f)
+        // сколько может — кропает камера, остальное растягиваем на экране
+        val rest = zoom / captureManager.setZoom(zoom)
+        previewView.setTransform(Matrix().apply {
+            setScale(rest, rest, previewView.width / 2f, previewView.height / 2f)
+        })
+        previewView.invalidate()
+        zoomText.text = "%.1f×".format(zoom)
+        if (moveBar) zoomSeek.progress = (ln(zoom) / ln(100f) * 1000f).roundToInt()
+    }
+
+    /** Увеличивает снимок с зумом: нейросеть дорисовывает детали, затем доводим до 2048 px. */
+    private fun enlarge(source: Bitmap, info: StringBuilder): Bitmap {
+        var result = source
+        try {
+            if (NeuralUpscaler.available(this)) {
+                var limit = 512 // больше — нейросеть считала бы минутами, а реальных деталей и так хватает
+                repeat(2) {
+                    if (max(result.width, result.height) <= limit) {
+                        result = NeuralUpscaler.upscale4x(this, result) { done, total ->
+                            runOnUiThread { statusText.text = "ИИ-детали: $done/$total" }
+                        }
+                        info.append("ИИ-увеличение ×4 (ESRGAN)\n")
+                    }
+                    limit = 256
+                }
+            } else {
+                info.append("Модели ИИ нет в APK (см. build.yml)\n")
+            }
+        } catch (e: Throwable) {
+            info.append("ИИ не сработал: ${e.message}\n")
+        }
+        val side = max(result.width, result.height)
+        if (side >= 2048) return result
+        return Bitmap.createScaledBitmap(result, result.width * 2048 / side, result.height * 2048 / side, true)
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -299,6 +371,7 @@ class MainActivity : AppCompatActivity() {
                     opening = false
                     cameraReady = true
                     setShutterEnabled(true)
+                    applyZoom(zoom)
                     statusText.text = "RAW • ${rawSize?.width}×${rawSize?.height}"
                     updateDebug()
                 }
@@ -371,12 +444,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Сколько кадров серии можно держать в памяти одновременно вместе с буферами слияния. */
-    private fun maxFramesForMemory(): Int {
+    private fun maxFramesForMemory(shotZoom: Float): Int {
         val raw = rawSize ?: return 4
         val wh = raw.width.toLong() * raw.height
         val maxMem = Runtime.getRuntime().maxMemory()
         // слияние: ~8 байт на пиксель RAW на буферы + 2 байта на каждый кадр серии; проявка: ~13 байт на пиксель
-        val budget = (maxMem * 0.7).toLong() - 8L * wh - 50L * 1024 * 1024
+        // при зуме от 2× добавляются буферы сверхразрешения
+        val extra = if (shotZoom >= 2f) (24f * wh / (shotZoom * shotZoom)).toLong() + 3L * wh else 0L
+        val budget = (maxMem * 0.8).toLong() - 8L * wh - 40L * 1024 * 1024 - extra
         return (budget / (2L * wh)).toInt().coerceIn(1, 12)
     }
 
@@ -384,8 +459,10 @@ class MainActivity : AppCompatActivity() {
         val night = nightMode
         val jpegDeg = jpegOrientation() // фиксируем угол в момент нажатия
         val format = saveFormat
+        val shotZoom = zoom
         // Только RAW: слияния нет, хватит 3 кадров, чтобы выбрать самый резкий.
-        val maxFrames = if (format.jpg) maxFramesForMemory() else minOf(3, maxFramesForMemory())
+        val memoryFrames = maxFramesForMemory(shotZoom)
+        val maxFrames = if (format.jpg) memoryFrames else minOf(3, memoryFrames)
         val plan = captureManager.planBurst(night, maxFrames, protectHighlights = format.jpg)
         // Для режима «только RAW» миниатюру берём из видоискателя.
         val previewThumb = if (format.jpg) null else previewView.getBitmap(192, 256)?.let {
@@ -397,7 +474,7 @@ class MainActivity : AppCompatActivity() {
             frameCount = plan.frames,
             exposureTimeNs = plan.exposureNs,
             iso = plan.iso,
-            onResult = { frames -> processor.execute { processBurst(frames, plan, night, jpegDeg, format, previewThumb) } },
+            onResult = { frames -> processor.execute { processBurst(frames, plan, night, jpegDeg, format, previewThumb, shotZoom) } },
             onError = { e ->
                 runOnUiThread {
                     statusText.text = "Ошибка съёмки"
@@ -416,7 +493,8 @@ class MainActivity : AppCompatActivity() {
         night: Boolean,
         jpegDeg: Int,
         format: SaveFormat,
-        previewThumb: Bitmap?
+        previewThumb: Bitmap?,
+        shotZoom: Float
     ) {
         runOnUiThread { statusText.text = "Обработка…" }
         val info = StringBuilder()
@@ -431,9 +509,9 @@ class MainActivity : AppCompatActivity() {
                 // только RAW: проявка не нужна, берём самый резкий кадр
                 ref = frames.getOrNull(RawMerger.sharpestIndex(frames))
                 frames.clear()
-            } else if (count >= 2) {
+            } else if (count >= 1) {
                 val merged = try {
-                    RawMerger.merge(frames, count)
+                    RawMerger.merge(frames, count, shotZoom)
                 } catch (oom: OutOfMemoryError) {
                     null
                 }
@@ -443,7 +521,7 @@ class MainActivity : AppCompatActivity() {
                     info.append("Слияние: %.1f с\n".format((System.currentTimeMillis() - t0) / 1000.0))
                     bitmap = SimpleDebayer.develop(
                         merged.image, merged.ref,
-                        SimpleDebayer.Options(night = night, minGain = plan.minGain)
+                        SimpleDebayer.Options(night = night, minGain = plan.minGain, crop = merged.crop)
                     )
                 }
             }
@@ -453,7 +531,11 @@ class MainActivity : AppCompatActivity() {
                 if (one != null) {
                     ref = one
                     frames.clear()
-                    bitmap = SimpleDebayer.toPreviewBitmap(one)
+                    bitmap = SimpleDebayer.toPreviewBitmap(one)?.let { full ->
+                        val w = (full.width / shotZoom).toInt().coerceAtLeast(16)
+                        val h = (full.height / shotZoom).toInt().coerceAtLeast(12)
+                        Bitmap.createBitmap(full, (full.width - w) / 2, (full.height - h) / 2, w, h)
+                    }
                     info.append("Слияния нет — обработан один кадр\n")
                 }
             }
@@ -461,6 +543,13 @@ class MainActivity : AppCompatActivity() {
             info.append("Не хватило памяти для обработки\n")
         } catch (e: Exception) {
             info.append("Ошибка обработки: ${e.message}\n")
+        }
+
+        if (shotZoom > 1.001f) {
+            info.append("Зум: %.1f×\n".format(shotZoom))
+            bitmap = bitmap?.let {
+                try { enlarge(it, info) } catch (oom: OutOfMemoryError) { it }
+            }
         }
 
         var jpegUri: Uri? = null
