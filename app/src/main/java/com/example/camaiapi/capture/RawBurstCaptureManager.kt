@@ -1,6 +1,7 @@
 package com.example.camaiapi.capture
 
 import android.content.Context
+import android.graphics.Rect
 import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -203,6 +204,7 @@ class RawBurstCaptureManager(context: Context) {
             ?: return onError(IllegalStateException("камера $cameraId не отдаёт список размеров RAW_SENSOR"))
 
         characteristicsStatic = chars
+        maxCameraZoom = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
         whiteLevelStatic = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023
         // Статический black level на случай, если камера не отдаёт динамический в результате.
         blackLevelStatic = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)?.let { p ->
@@ -281,12 +283,7 @@ class RawBurstCaptureManager(context: Context) {
                     override fun onConfigured(session: CameraCaptureSession) {
                         captureSession = session
                         try {
-                            val previewRequest = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                                addTarget(previewSurface)
-                                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                            }.build()
-                            session.setRepeatingRequest(previewRequest, previewCallback, handler)
+                            startPreview()
                             onOpened()
                         } catch (e: Exception) {
                             onError(e)
@@ -302,6 +299,39 @@ class RawBurstCaptureManager(context: Context) {
         } catch (e: Exception) {
             onError(e)
         }
+    }
+
+    private var previewZoom = 1f
+    private var maxCameraZoom = 1f
+
+    /** Зумит превью силами камеры и возвращает, какую часть зума она взяла на себя. RAW не кропается. */
+    fun setZoom(zoom: Float): Float {
+        previewZoom = zoom.coerceIn(1f, maxCameraZoom)
+        try {
+            startPreview()
+        } catch (e: Exception) {
+            Log.w("RawBurstCapture", "не удалось изменить зум: $e")
+        }
+        return previewZoom
+    }
+
+    private fun startPreview() {
+        val device = cameraDevice ?: return
+        val session = captureSession ?: return
+        val surface = previewSurface ?: return
+        val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+            addTarget(surface)
+            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            characteristicsStatic?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.let { a ->
+                val w = (a.width() / previewZoom).toInt()
+                val h = (a.height() / previewZoom).toInt()
+                val left = (a.width() - w) / 2
+                val top = (a.height() - h) / 2
+                set(CaptureRequest.SCALER_CROP_REGION, Rect(left, top, left + w, top + h))
+            }
+        }.build()
+        session.setRepeatingRequest(request, previewCallback, bgHandler)
     }
 
     /**
@@ -392,7 +422,7 @@ class RawBurstCaptureManager(context: Context) {
     fun planBurst(night: Boolean, maxFrames: Int, protectHighlights: Boolean): BurstPlan {
         val t0 = lastAeExposureNs
         val iso0 = lastAeIso
-        val frames = (if (night) 10 else 4).coerceAtMost(maxFrames).coerceAtLeast(1)
+        val frames = (if (night) 12 else 8).coerceAtMost(maxFrames).coerceAtLeast(1)
         val er = exposureRangeNs
         val ir = isoRange
         if (!manualSensorSupported || er == null || ir == null || t0 <= 0L || iso0 <= 0) {
@@ -405,7 +435,7 @@ class RawBurstCaptureManager(context: Context) {
         var tClamped = tN.coerceIn(er.first, er.last)
         var isoN = (iso0.toDouble() * boost * t0.toDouble() / tClamped.toDouble()).toInt().coerceIn(ir.first, ir.last)
         var minGain = 1f
-        if (protectHighlights && !night) {
+        if (protectHighlights && !night && isoN < 800) { // в темноте недосвет только добавил бы шума
             // Как в HDR+: чуть недосвечиваем, чтобы не выбить света. Сначала снижаем ISO
             // (выдержка не меняется — нет полос от мерцающих ламп), выдержку режем только на ярком свету.
             val lowIso = (isoN * 0.7).toInt()
