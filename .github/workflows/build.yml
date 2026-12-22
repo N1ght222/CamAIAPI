@@ -29,6 +29,11 @@ jobs:
         with:
           gradle-version: '8.13'
 
+      - name: Download AI model
+        run: |
+          mkdir -p app/src/main/assets
+          curl -fL --retry 3 -o app/src/main/assets/ESRGAN.tflite https://storage.googleapis.com/download.tensorflow.org/models/tflite/esrgan/ESRGAN.tflite
+
       - name: Build debug APK
         run: gradle assembleDebug --no-daemon
 
