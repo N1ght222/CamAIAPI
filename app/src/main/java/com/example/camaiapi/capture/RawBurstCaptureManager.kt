@@ -378,7 +378,9 @@ class RawBurstCaptureManager(context: Context) {
         val frames: Int,
         /** true — кадры снимаются с фиксированной (ручной или заблокированной) экспозицией. */
         val fixedExposure: Boolean,
-        val note: String
+        val note: String,
+        /** Во сколько раз проявке надо подтянуть яркость из-за намеренного недосвета. */
+        val minGain: Float = 1f
     )
 
     /**
@@ -387,7 +389,7 @@ class RawBurstCaptureManager(context: Context) {
      * Ночь: выдержка до ~4 раз длиннее (но не дольше 125 мс — рука дрожит), ISO ниже настолько же и ещё на +1 EV
      * светлее; до 10 кадров. Меньше аналогового усиления = меньше шума. [maxFrames] — ограничение по памяти.
      */
-    fun planBurst(night: Boolean, maxFrames: Int): BurstPlan {
+    fun planBurst(night: Boolean, maxFrames: Int, protectHighlights: Boolean): BurstPlan {
         val t0 = lastAeExposureNs
         val iso0 = lastAeIso
         val frames = (if (night) 10 else 4).coerceAtMost(maxFrames).coerceAtLeast(1)
@@ -400,11 +402,25 @@ class RawBurstCaptureManager(context: Context) {
         val boost = if (night) 2.0 else 1.0
         val maxNightNs = 125_000_000L
         val tN = if (night) minOf((t0 * 4), maxNightNs).coerceAtLeast(t0) else t0
-        val tClamped = tN.coerceIn(er.first, er.last)
-        val isoN = (iso0.toDouble() * boost * t0.toDouble() / tClamped.toDouble()).toInt().coerceIn(ir.first, ir.last)
+        var tClamped = tN.coerceIn(er.first, er.last)
+        var isoN = (iso0.toDouble() * boost * t0.toDouble() / tClamped.toDouble()).toInt().coerceIn(ir.first, ir.last)
+        var minGain = 1f
+        if (protectHighlights && !night) {
+            // Как в HDR+: чуть недосвечиваем, чтобы не выбить света. Сначала снижаем ISO
+            // (выдержка не меняется — нет полос от мерцающих ламп), выдержку режем только на ярком свету.
+            val lowIso = (isoN * 0.7).toInt()
+            val shortT = (tClamped * 0.7).toLong()
+            if (lowIso >= ir.first) {
+                minGain = isoN.toFloat() / lowIso
+                isoN = lowIso
+            } else if (tClamped < 5_000_000L && shortT >= er.first) {
+                minGain = tClamped.toFloat() / shortT
+                tClamped = shortT
+            }
+        }
         return BurstPlan(tClamped, isoN, frames, true,
             "%d × %.0f мс, ISO %d (превью: %.0f мс, ISO %d)".format(
-                frames, tClamped / 1e6, isoN, t0 / 1e6, iso0))
+                frames, tClamped / 1e6, isoN, t0 / 1e6, iso0), minGain)
     }
 
     private val captureCallback = object : CameraCaptureSession.CaptureCallback() {
