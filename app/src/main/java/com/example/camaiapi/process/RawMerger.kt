@@ -23,7 +23,9 @@ object RawMerger {
         val image: QuadImage,
         val ref: RawFrame,
         val framesUsed: Int,
-        val report: String
+        val report: String,
+        /** Вырезанная область (u0, v0, ширина, высота в долях кадра) или null без зума. */
+        val crop: FloatArray?
     )
 
     private const val TILE = 16
@@ -39,7 +41,7 @@ object RawMerger {
      * [frames] будет опустошён по ходу (кроме возвращаемого опорного кадра), чтобы вовремя освобождать память.
      * [maxFrames] — сколько кадров максимум использовать (по доступной памяти).
      */
-    fun merge(frames: MutableList<RawFrame>, maxFrames: Int = Int.MAX_VALUE): Result {
+    fun merge(frames: MutableList<RawFrame>, maxFrames: Int = Int.MAX_VALUE, zoom: Float = 1f): Result {
         require(frames.isNotEmpty()) { "нет кадров" }
         val ref = frames.removeAt(sharpestIndex(frames))
         while (frames.size > maxFrames - 1 && frames.isNotEmpty()) frames.removeAt(frames.lastIndex)
@@ -57,6 +59,16 @@ object RawMerger {
             }
         }
 
+        // область зума в пикселях RAW (чётные, чтобы не сбить порядок Байера)
+        val zoomed = zoom > 1.001f
+        val cw = ((ref.width / zoom).toInt() and 1.inv()).coerceAtLeast(32)
+        val ch = ((ref.height / zoom).toInt() and 1.inv()).coerceAtLeast(24)
+        val x0 = ((ref.width - cw) / 2) and 1.inv()
+        val y0 = ((ref.height - ch) / 2) and 1.inv()
+        val superRes = if (zoom >= 2f) SuperRes(x0, y0, cw, ch) else null
+        superRes?.add(refR, null)
+        val motion = if (superRes != null) FloatArray(qw * qh * 3) else null
+
         val noise = noiseModel(ref, refR)
         var used = 1
         var rejected = 0.0
@@ -69,7 +81,9 @@ object RawMerger {
                 val r = try { RawReader(f) } catch (e: Exception) { continue }
                 if (r.qw != qw || r.qh != qh) continue
                 val field = align(refPyr, pyramid(grayOf(r)))
-                rejected += mergeInto(acc, wsum, refR, r, field, noise)
+                motion?.fill(0f)
+                rejected += mergeInto(acc, wsum, refR, r, field, noise, motion)
+                superRes?.add(r, motion)
                 for (k in field.dx.indices) { shiftSum += sqrt((field.dx[k] * field.dx[k] + field.dy[k] * field.dy[k]).toDouble()); shiftN++ }
                 used++
             }
@@ -85,7 +99,22 @@ object RawMerger {
         val report = "Слияние: $used кадр(ов), сдвиг ≈ %.1f px, отброшено %.1f%% пикселей, шум ×%.2f%s".format(
             shift * 2, rej, noise.kappa, if (noise.fromProfile) "" else " (без профиля камеры)"
         )
-        return Result(QuadImage(qw, qh, acc), ref, used, report)
+        val image = when {
+            superRes != null -> superRes.toImage()
+            zoomed -> {
+                val w = cw / 2
+                val h = ch / 2
+                val part = FloatArray(w * h * 4)
+                for (y in 0 until h) System.arraycopy(acc, ((y0 / 2 + y) * qw + x0 / 2) * 4, part, y * w * 4, w * 4)
+                QuadImage(w, h, part)
+            }
+            else -> QuadImage(qw, qh, acc)
+        }
+        val crop = if (!zoomed) null else floatArrayOf(
+            x0.toFloat() / ref.width, y0.toFloat() / ref.height,
+            cw.toFloat() / ref.width, ch.toFloat() / ref.height
+        )
+        return Result(image, ref, used, report, crop)
     }
 
     // ---------- вспомогательное ----------
@@ -300,7 +329,7 @@ object RawMerger {
     /** Добавляет кадр [cur], выровненный по [field], в накопитель. Возвращает число отброшенных пикселей. */
     private fun mergeInto(
         acc: FloatArray, wsum: FloatArray,
-        ref: RawReader, cur: RawReader, field: Field, noise: Noise
+        ref: RawReader, cur: RawReader, field: Field, noise: Noise, motion: FloatArray?
     ): Long {
         val qw = ref.qw
         val qh = ref.qh
@@ -353,6 +382,11 @@ object RawMerger {
                 val w = if (t <= 2f) 1f else if (t >= 7f) 0f else (7f - t) / 5f
                 if (w < 0.5f) rejected++
                 val i = y * qw + x
+                if (motion != null) {
+                    motion[i * 3] = dx
+                    motion[i * 3 + 1] = dy
+                    motion[i * 3 + 2] = w
+                }
                 if (w > 0f) {
                     acc[i * 4] += w * cv[0]
                     acc[i * 4 + 1] += w * cv[1]

@@ -24,7 +24,9 @@ object SimpleDebayer {
         val night: Boolean = false,
         val denoise: Boolean = true,
         /** Минимальная подтяжка: компенсирует намеренный недосвет серии (защита светов). */
-        val minGain: Float = 1f
+        val minGain: Float = 1f,
+        /** Область кадра при зуме (u0, v0, ширина, высота в долях) — для карты виньетирования. */
+        val crop: FloatArray? = null
     )
 
     /** Краткий отчёт о последней проявке — показываем в окне «i». */
@@ -135,14 +137,14 @@ object SimpleDebayer {
         val yp = FloatArray(n)
         Parallel.forRange(h) { from, until ->
         for (by in from until until) {
-            val v = by * invH
+            val v = (opt.crop?.get(1) ?: 0f) + by * invH * (opt.crop?.get(3) ?: 1f)
             for (bx in 0 until w) {
                 val i = by * w + bx
                 var r = d[i * 4]
                 var g = (d[i * 4 + 1] + d[i * 4 + 2]) * 0.5f
                 var b = d[i * 4 + 3]
                 if (sR != null && sG != null && sB != null) {
-                    val u = bx * invW
+                    val u = (opt.crop?.get(0) ?: 0f) + bx * invW * (opt.crop?.get(2) ?: 1f)
                     r *= sR.at(u, v); g *= sG.at(u, v); b *= sB.at(u, v)
                 }
                 // сверху обрезаем (пересвет станет белым, а не цветным), снизу — НЕ обрезаем
@@ -170,6 +172,10 @@ object SimpleDebayer {
         if (opt.denoise) {
             val sigma = Denoise.estimateSigma(yp, w, h)
             yd = Denoise.lumaBilateral(yp, w, h, sigma, if (opt.night) 3 else 2, if (opt.night) 1.7f else 1.4f)
+            val bilateral = yd
+            val strength = if (opt.night) 2.2f else 1.8f
+            val thr = FloatArray(n) { max(Denoise.sigmaAt(sigma, bilateral[it]) * strength, 0.001f) }
+            yd = Denoise.multiScale(bilateral, w, h, thr, 4)
             chroma = Denoise.chromaCoarse(lin, yp, yd, w, h, sigma)
             sigmaLut = sigma
             report.append("Шум σ: тени %.4f, середина %.4f, света %.4f\n".format(
@@ -227,7 +233,7 @@ object SimpleDebayer {
             }
         }
         val local = ShadeGrid(gw, gh, FloatArray(gw * gh) { k ->
-            (targetLogAvg.toFloat() / (base[k] * gain + 0.005f)).pow(0.25f).coerceIn(0.75f, 1.6f)
+            (targetLogAvg.toFloat() / (base[k] * gain + 0.005f)).pow(0.25f).coerceIn(0.75f, 1.35f)
         })
 
         // --- сборка: яркость после шумодава + резкость + цвет, тоновая кривая, гамма ---
@@ -247,7 +253,7 @@ object SimpleDebayer {
                     if (chromaF != null) {
                         chromaF.sample(bx, by, cs)
                         // в тенях цвет берём из размытого, в светах оставляем мелкие цветные детали
-                        val a = ((ydn - 0.04f) / 0.25f).coerceIn(0f, 1f) * 0.85f
+                        val a = ((ydn - 0.08f) / 0.35f).coerceIn(0f, 1f) * 0.7f
                         cr = cs[0] + a * (cr - cs[0])
                         cb = cs[1] + a * (cb - cs[1])
                     }
@@ -259,7 +265,7 @@ object SimpleDebayer {
                             ydF[i - 1] + ydn + ydF[i + 1] +
                             ydF[i + w - 1] + ydF[i + w] + ydF[i + w + 1]) / 9f
                         val diff = ydn - mean
-                        val thr = 0.5f * Denoise.sigmaAt(sigmaF, ydn)
+                        val thr = 2f * Denoise.sigmaAt(sigmaF, ydn) // не усиливать зерно
                         val detail = diff - diff.coerceIn(-thr, thr)
                         val limit = 0.15f * max(ydn, 0f) + 0.005f
                         ysh = max(ydn + (0.7f * detail).coerceIn(-limit, limit), 0f)
@@ -271,7 +277,7 @@ object SimpleDebayer {
 
                     val total = gain * lg
                     val l = max(ydn, 0f) * total
-                    val sat = 1.08f * (0.6f + 0.4f * smooth(0.005f, 0.06f, ydn * gain))
+                    val sat = 1.08f * (0.45f + 0.55f * smooth(0.005f, 0.08f, ydn * gain))
                     cr *= sat; cb *= sat
                     val r2 = ysh + cr
                     val b2 = ysh + cb

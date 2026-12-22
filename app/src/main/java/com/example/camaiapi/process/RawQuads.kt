@@ -51,6 +51,13 @@ internal class RawReader(private val f: RawFrame) {
     private fun at(o: Int): Int =
         (data[o].toInt() and 0xFF) or ((data[o + 1].toInt() and 0xFF) shl 8)
 
+    private val channels = IntArray(4).also { for (c in 0 until 4) it[cdy[c] * 2 + cdx[c]] = c }
+
+    fun channelAt(x: Int, y: Int): Int = channels[(y and 1) * 2 + (x and 1)]
+
+    /** Нормированное значение пикселя RAW канала [c] (без проверки границ). */
+    fun pixel(x: Int, y: Int, c: Int): Float = (at(y * stride + x * 2) - black[c]) * invRange[c]
+
     fun read(c: Int, bx: Int, by: Int): Float {
         val x = bx.coerceIn(0, qw - 1) * 2 + cdx[c]
         val y = by.coerceIn(0, qh - 1) * 2 + cdy[c]

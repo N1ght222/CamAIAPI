@@ -32,7 +32,7 @@ object Denoise {
         }
         val sigma = FloatArray(BINS) { Float.NaN }
         for (b in 0 until BINS) {
-            if (counts[b] < 150) continue
+            if (counts[b] < (w * h / 200).coerceIn(20, 150)) continue
             samples[b].sort()
             val med = samples[b][counts[b] / 2]
             // MAD -> σ; остаток "пиксель - среднее 4 соседей" имеет дисперсию 1.25 σ²
@@ -96,6 +96,57 @@ object Denoise {
                 out[ic] = sum / wsum // центр всегда даёт вес > 0
             }
         }
+        }
+        return out
+    }
+
+    private fun half(v: FloatArray, w: Int, h: Int): FloatArray {
+        val sw = (w + 1) / 2
+        return FloatArray(sw * ((h + 1) / 2)) { k ->
+            val x = (k % sw) * 2
+            val y = (k / sw) * 2
+            val x1 = minOf(x + 1, w - 1)
+            val y1 = minOf(y + 1, h - 1)
+            (v[y * w + x] + v[y * w + x1] + v[y1 * w + x] + v[y1 * w + x1]) * 0.25f
+        }
+    }
+
+    /**
+     * Многомасштабное подавление шума: на каждом уровне пирамиды детали слабее порога [thr] гасятся,
+     * сильные (контуры) сохраняются. Убирает и мелкое зерно, и крупные пятна.
+     */
+    fun multiScale(v: FloatArray, w: Int, h: Int, thr: FloatArray, levels: Int): FloatArray {
+        if (levels == 0 || w < 8 || h < 8) return v
+        val sw = (w + 1) / 2
+        val sh = (h + 1) / 2
+        val small = half(v, w, h)
+        val smallThr = half(thr, w, h)
+        for (i in smallThr.indices) smallThr[i] *= 0.6f
+        val clean = multiScale(small, sw, sh, smallThr, levels - 1)
+        val out = FloatArray(w * h)
+        Parallel.forRange(h) { from, until ->
+            for (y in from until until) {
+                val fy = (y * 0.5f - 0.25f).coerceIn(0f, sh - 1f)
+                val y0 = fy.toInt()
+                val y1 = minOf(y0 + 1, sh - 1)
+                val ty = fy - y0
+                for (x in 0 until w) {
+                    val fx = (x * 0.5f - 0.25f).coerceIn(0f, sw - 1f)
+                    val x0 = fx.toInt()
+                    val x1 = minOf(x0 + 1, sw - 1)
+                    val tx = fx - x0
+                    val a = y0 * sw + x0
+                    val b = y0 * sw + x1
+                    val c = y1 * sw + x0
+                    val d = y1 * sw + x1
+                    val low = (small[a] * (1 - tx) + small[b] * tx) * (1 - ty) + (small[c] * (1 - tx) + small[d] * tx) * ty
+                    val base = (clean[a] * (1 - tx) + clean[b] * tx) * (1 - ty) + (clean[c] * (1 - tx) + clean[d] * tx) * ty
+                    val i = y * w + x
+                    val detail = v[i] - low
+                    val d2 = detail * detail
+                    out[i] = base + detail * d2 / (d2 + thr[i] * thr[i] + 1e-12f)
+                }
+            }
         }
         return out
     }
@@ -179,6 +230,8 @@ object Denoise {
             ocr[kc] = sr / ws; ocb[kc] = sb / ws
         }
         }
-        return CoarseChroma(cw, ch, ocr, ocb, w, h)
+        // крупные цветные пятна: многомасштабный проход по цвету
+        val thr = FloatArray(cw * ch) { max(2f * sigmaAt(sigmaLut, yc[it]), 0.002f) }
+        return CoarseChroma(cw, ch, multiScale(ocr, cw, ch, thr, 4), multiScale(ocb, cw, ch, thr, 4), w, h)
     }
 }
