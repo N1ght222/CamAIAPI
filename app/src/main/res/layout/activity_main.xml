@@ -21,9 +21,42 @@
             android:gravity="center"
             android:paddingStart="14dp"
             android:paddingEnd="14dp"
+            android:ellipsize="end"
+            android:maxWidth="180dp"
+            android:maxLines="1"
             android:text="Открываю камеру…"
             android:textColor="#FFFFFF"
             android:textSize="13sp" />
+
+        <TextView
+            android:id="@+id/aiButton"
+            android:layout_width="wrap_content"
+            android:layout_height="32dp"
+            android:layout_gravity="center_vertical|start"
+            android:layout_marginStart="10dp"
+            android:layout_marginEnd="10dp"
+            android:background="@drawable/bg_chip"
+            android:gravity="center"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="ИИ вкл"
+            android:textColor="#FFFFFF"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/formatButton"
+            android:layout_width="wrap_content"
+            android:layout_height="32dp"
+            android:layout_gravity="center_vertical|end"
+            android:layout_marginStart="10dp"
+            android:layout_marginEnd="10dp"
+            android:background="@drawable/bg_chip"
+            android:gravity="center"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="RAW+JPG"
+            android:textColor="#FFFFFF"
+            android:textSize="12sp" />
     </FrameLayout>
 
     <!-- Видоискатель 4:3 на всю ширину (высота считается в AutoFitTextureView) -->
@@ -47,31 +80,11 @@
             android:textSize="12sp"
             android:visibility="gone" />
 
-        <LinearLayout
+        <com.example.camaiapi.ui.ZoomControlView
+            android:id="@+id/zoomControl"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_gravity="bottom"
-            android:gravity="center_vertical"
-            android:orientation="horizontal"
-            android:padding="8dp">
-
-            <TextView
-                android:id="@+id/zoomText"
-                android:layout_width="64dp"
-                android:layout_height="32dp"
-                android:background="@drawable/bg_chip"
-                android:gravity="center"
-                android:text="1.0×"
-                android:textColor="#FFFFFF"
-                android:textSize="13sp" />
-
-            <SeekBar
-                android:id="@+id/zoomSeek"
-                android:layout_width="0dp"
-                android:layout_height="32dp"
-                android:layout_weight="1"
-                android:max="1000" />
-        </LinearLayout>
+            android:layout_height="110dp"
+            android:layout_gravity="bottom" />
     </FrameLayout>
 
     <!-- Нижняя панель: превью последнего снимка | затвор | инфо -->
@@ -107,25 +120,21 @@
                 android:textStyle="bold" />
 
             <TextView
-                android:id="@+id/formatButton"
+                android:id="@+id/modeMoon"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_gravity="center_vertical"
-                android:layout_marginStart="12dp"
-                android:background="@drawable/bg_chip"
-                android:paddingHorizontal="12dp"
-                android:paddingVertical="6dp"
-                android:text="RAW+JPG"
-                android:textColor="#FFFFFF"
-                android:textSize="13sp" />
+                android:padding="10dp"
+                android:text="ЛУНА"
+                android:textSize="14sp"
+                android:textStyle="bold" />
         </LinearLayout>
 
-        <ImageView
+        <com.example.camaiapi.ui.ProgressThumbView
             android:id="@+id/thumbView"
-            android:layout_width="56dp"
-            android:layout_height="56dp"
+            android:layout_width="64dp"
+            android:layout_height="64dp"
             android:layout_gravity="center_vertical|start"
-            android:layout_marginStart="32dp"
+            android:layout_marginStart="28dp"
             android:background="@drawable/bg_thumb"
             android:contentDescription="Последний снимок"
             android:padding="2dp"
