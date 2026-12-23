@@ -26,7 +26,9 @@ object SimpleDebayer {
         /** Минимальная подтяжка: компенсирует намеренный недосвет серии (защита светов). */
         val minGain: Float = 1f,
         /** Область кадра при зуме (u0, v0, ширина, высота в долях) — для карты виньетирования. */
-        val crop: FloatArray? = null
+        val crop: FloatArray? = null,
+        /** Ход проявки от 0 до 1. */
+        val progress: (Float) -> Unit = {}
     )
 
     /** Краткий отчёт о последней проявке — показываем в окне «i». */
@@ -168,19 +170,24 @@ object SimpleDebayer {
         // --- шумодав ---
         var yd = yp
         var chroma: Denoise.CoarseChroma? = null
+        opt.progress(0.25f)
         var sigmaLut: FloatArray? = null
         if (opt.denoise) {
             val sigma = Denoise.estimateSigma(yp, w, h)
             yd = Denoise.lumaBilateral(yp, w, h, sigma, if (opt.night) 3 else 2, if (opt.night) 1.7f else 1.4f)
+            opt.progress(0.55f)
             val bilateral = yd
             val strength = if (opt.night) 2.2f else 1.8f
             val thr = FloatArray(n) { max(Denoise.sigmaAt(sigma, bilateral[it]) * strength, 0.001f) }
             yd = Denoise.multiScale(bilateral, w, h, thr, 4)
+            opt.progress(0.65f)
             chroma = Denoise.chromaCoarse(lin, yp, yd, w, h, sigma)
             sigmaLut = sigma
             report.append("Шум σ: тени %.4f, середина %.4f, света %.4f\n".format(
                 Denoise.sigmaAt(sigma, 0.005f), Denoise.sigmaAt(sigma, 0.05f), Denoise.sigmaAt(sigma, 0.4f)))
         }
+
+        opt.progress(0.8f)
 
         // --- авто-экспозиция ---
         val targetLogAvg = if (opt.night) 0.12 else 0.10
@@ -199,7 +206,8 @@ object SimpleDebayer {
         val lut = IntArray(4096) { i ->
             val v = i / 4095.0
             val s = if (v <= 0.0031308) 12.92 * v else 1.055 * v.pow(1.0 / 2.4) - 0.055
-            (s * 255.0 + 0.5).toInt().coerceIn(0, 255)
+            val contrast = s + 0.25 * (s * s * (3.0 - 2.0 * s) - s) // лёгкая S-кривая, чтобы не было «дымки»
+            (contrast * 255.0 + 0.5).toInt().coerceIn(0, 255)
         }
         fun enc(v: Float): Int = lut[(v.coerceIn(0f, 1f) * 4095f + 0.5f).toInt()]
         fun smooth(e0: Float, e1: Float, x: Float): Float {

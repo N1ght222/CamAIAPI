@@ -41,7 +41,12 @@ object RawMerger {
      * [frames] будет опустошён по ходу (кроме возвращаемого опорного кадра), чтобы вовремя освобождать память.
      * [maxFrames] — сколько кадров максимум использовать (по доступной памяти).
      */
-    fun merge(frames: MutableList<RawFrame>, maxFrames: Int = Int.MAX_VALUE, zoom: Float = 1f): Result {
+    fun merge(
+        frames: MutableList<RawFrame>,
+        maxFrames: Int = Int.MAX_VALUE,
+        zoom: Float = 1f,
+        onProgress: (Float) -> Unit = {}
+    ): Result {
         require(frames.isNotEmpty()) { "нет кадров" }
         val ref = frames.removeAt(sharpestIndex(frames))
         while (frames.size > maxFrames - 1 && frames.isNotEmpty()) frames.removeAt(frames.lastIndex)
@@ -76,6 +81,7 @@ object RawMerger {
         var shiftN = 0
         if (frames.isNotEmpty()) {
             val refPyr = pyramid(grayOf(refR))
+            val total = frames.size
             while (frames.isNotEmpty()) {
                 val f = frames.removeAt(0) // убираем из списка — память кадра освободится после итерации
                 val r = try { RawReader(f) } catch (e: Exception) { continue }
@@ -86,6 +92,7 @@ object RawMerger {
                 superRes?.add(r, motion)
                 for (k in field.dx.indices) { shiftSum += sqrt((field.dx[k] * field.dx[k] + field.dy[k] * field.dy[k]).toDouble()); shiftN++ }
                 used++
+                onProgress((total - frames.size).toFloat() / total)
             }
         }
         Parallel.forRange(qh) { from, until ->

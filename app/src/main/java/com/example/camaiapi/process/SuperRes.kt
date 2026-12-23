@@ -12,7 +12,7 @@ internal class SuperRes(private val x0: Int, private val y0: Int, private val w:
     private val kernel = FloatArray(256) { exp(-(it / 32f) / 0.72f) } // гаусс, σ = 0.6 px
 
     /** [motion]: на квадрат 2x2 — сдвиг dx, dy (в квадратах) и вес; null — опорный кадр. */
-    fun add(r: RawReader, motion: FloatArray?) {
+    fun add(r: RawReader, motion: FloatArray?, shiftX: Float = 0f, shiftY: Float = 0f) {
         val qw = r.qw
         val maxX = r.qw * 2
         val maxY = r.qh * 2
@@ -20,8 +20,8 @@ internal class SuperRes(private val x0: Int, private val y0: Int, private val w:
             for (y in from until until) for (x in 0 until w) {
                 val ax = x0 + x
                 val ay = y0 + y
-                var px = ax.toFloat()
-                var py = ay.toFloat()
+                var px = ax + shiftX
+                var py = ay + shiftY
                 var frameWeight = 1f
                 if (motion != null) {
                     val m = ((ay / 2) * qw + ax / 2) * 3
