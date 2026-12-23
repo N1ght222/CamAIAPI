@@ -14,13 +14,11 @@ import android.os.Bundle
 import android.util.Size
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
-import android.widget.SeekBar
 import android.view.OrientationEventListener
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
 import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -33,16 +31,16 @@ import androidx.exifinterface.media.ExifInterface
 import com.example.camaiapi.capture.RawBurstCaptureManager
 import com.example.camaiapi.capture.RawBurstCaptureManager.RawFrame
 import com.example.camaiapi.process.GallerySaver
+import com.example.camaiapi.process.Moon
 import com.example.camaiapi.process.NeuralUpscaler
+import com.example.camaiapi.ui.ProgressThumbView
+import com.example.camaiapi.ui.ZoomControlView
 import com.example.camaiapi.process.Parallel
 import com.example.camaiapi.process.SimpleDebayer
 import com.example.camaiapi.ui.AutoFitTextureView
 import com.example.camaiapi.process.RawMerger
 import java.util.concurrent.Executors
-import kotlin.math.ln
 import kotlin.math.max
-import kotlin.math.pow
-import kotlin.math.roundToInt
 
 /**
  * Экран камеры: видоискатель 4:3 на всю ширину (как в gcam), снизу затвор,
@@ -60,11 +58,23 @@ class MainActivity : AppCompatActivity() {
         JPG_ONLY("JPG", true, false)
     }
 
+    private enum class Mode(val label: String) { PHOTO("фото"), NIGHT("ночь"), MOON("луна") }
+
+    /** Настройки снимка, зафиксированные в момент нажатия на затвор. */
+    private class Shot(
+        val mode: Mode, val jpegDeg: Int, val format: SaveFormat,
+        val zoom: Float, val ai: Boolean, val thumb: Bitmap?
+    )
+
     private var saveFormat = SaveFormat.RAW_JPG
     private lateinit var formatButton: TextView
-    private lateinit var zoomText: TextView
-    private lateinit var zoomSeek: SeekBar
+    private lateinit var aiButton: TextView
+    private lateinit var zoomControl: ZoomControlView
+    private var aiEnabled = true
     private var zoom = 1f
+    private var viewScale = 1f
+    private var mode = Mode.PHOTO
+    @Volatile private var postedProgress = 0f
 
     private lateinit var root: View
     private lateinit var topBar: View
@@ -72,12 +82,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var debugText: TextView
     private lateinit var infoButton: TextView
-    private lateinit var thumbView: ImageView
+    private lateinit var thumbView: ProgressThumbView
     private lateinit var shutterButton: FrameLayout
     private lateinit var shutterInner: View
     private lateinit var previewView: AutoFitTextureView
     private lateinit var modePhoto: TextView
     private lateinit var modeNight: TextView
+    private lateinit var modeMoon: TextView
     private lateinit var captureManager: RawBurstCaptureManager
 
     private var cameraId: String? = null
@@ -93,7 +104,6 @@ class MainActivity : AppCompatActivity() {
     private var uiRotation = 0f
     private var lastSavedUri: Uri? = null
     private var lastCaptureInfo = ""
-    private var nightMode = false
 
     // Тяжёлая обработка (выравнивание, слияние, шумодав) — в отдельном потоке, не в потоке камеры и не в UI.
     private val processor = Executors.newSingleThreadExecutor()
@@ -151,9 +161,18 @@ class MainActivity : AppCompatActivity() {
         previewView = findViewById(R.id.previewView)
         modePhoto = findViewById(R.id.modePhoto)
         modeNight = findViewById(R.id.modeNight)
-        modePhoto.setOnClickListener { setNightMode(false) }
-        modeNight.setOnClickListener { setNightMode(true) }
-        setNightMode(false)
+        modeMoon = findViewById(R.id.modeMoon)
+        modePhoto.setOnClickListener { setMode(Mode.PHOTO) }
+        modeNight.setOnClickListener { setMode(Mode.NIGHT) }
+        modeMoon.setOnClickListener { setMode(Mode.MOON) }
+        aiButton = findViewById(R.id.aiButton)
+        aiEnabled = getPreferences(MODE_PRIVATE).getBoolean("ai", true)
+        showAiState()
+        aiButton.setOnClickListener {
+            aiEnabled = !aiEnabled
+            showAiState()
+            getPreferences(MODE_PRIVATE).edit().putBoolean("ai", aiEnabled).apply()
+        }
         formatButton = findViewById(R.id.formatButton)
         val stored = getPreferences(MODE_PRIVATE).getString("format", null)
         saveFormat = SaveFormat.values().firstOrNull { it.name == stored } ?: SaveFormat.RAW_JPG
@@ -166,6 +185,7 @@ class MainActivity : AppCompatActivity() {
         }
         captureManager = RawBurstCaptureManager(this)
         setupZoom()
+        setMode(Mode.PHOTO)
         setShutterEnabled(false)
 
         // Отступы под вырез/жестовую панель.
@@ -233,19 +253,8 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun setupZoom() {
-        zoomText = findViewById(R.id.zoomText)
-        zoomSeek = findViewById(R.id.zoomSeek)
-        zoomSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
-                // логарифмическая шкала 1×…100×: малые зумы выбирать так же удобно, как большие
-                if (fromUser) applyZoom(100f.pow(progress / 1000f), moveBar = false)
-            }
-            override fun onStartTrackingTouch(bar: SeekBar) {}
-            override fun onStopTrackingTouch(bar: SeekBar) {}
-        })
-        zoomText.setOnClickListener {
-            applyZoom(floatArrayOf(2f, 5f, 10f, 30f, 100f).firstOrNull { it > zoom + 0.05f } ?: 1f)
-        }
+        zoomControl = findViewById(R.id.zoomControl)
+        zoomControl.onZoom = { applyZoom(it) }
         val pinch = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 applyZoom(zoom * detector.scaleFactor)
@@ -255,41 +264,63 @@ class MainActivity : AppCompatActivity() {
         previewView.setOnTouchListener { _, e -> pinch.onTouchEvent(e); true }
     }
 
-    private fun applyZoom(value: Float, moveBar: Boolean = true) {
+    private fun applyZoom(value: Float) {
         zoom = value.coerceIn(1f, 100f)
         // сколько может — кропает камера, остальное растягиваем на экране
-        val rest = zoom / captureManager.setZoom(zoom)
+        viewScale = zoom / captureManager.setZoom(zoom)
         previewView.setTransform(Matrix().apply {
-            setScale(rest, rest, previewView.width / 2f, previewView.height / 2f)
+            setScale(viewScale, viewScale, previewView.width / 2f, previewView.height / 2f)
         })
         previewView.invalidate()
-        zoomText.text = "%.1f×".format(zoom)
-        if (moveBar) zoomSeek.progress = (ln(zoom) / ln(100f) * 1000f).roundToInt()
+        zoomControl.zoom = zoom
     }
 
-    /** Увеличивает снимок с зумом: нейросеть дорисовывает детали, затем доводим до 2048 px. */
-    private fun enlarge(source: Bitmap, info: StringBuilder): Bitmap {
+    private fun showAiState() {
+        aiButton.text = if (aiEnabled) "ИИ вкл" else "ИИ выкл"
+        aiButton.setTextColor(if (aiEnabled) 0xFFFFD54F.toInt() else 0x99FFFFFF.toInt())
+    }
+
+    private fun progress(value: Float) {
+        if (value - postedProgress < 0.02f) return
+        postedProgress = value
+        runOnUiThread {
+            thumbView.progressTo(value)
+            statusText.text = "Обработка ${(value * 100).toInt()}%"
+        }
+    }
+
+    /** ИИ-дорисовка (если включена) и доведение зум-снимка минимум до 2048 px. */
+    private fun enhance(source: Bitmap, shot: Shot, info: StringBuilder): Bitmap {
         var result = source
-        try {
-            if (NeuralUpscaler.available(this)) {
-                var limit = 512 // больше — нейросеть считала бы минутами, а реальных деталей и так хватает
-                repeat(2) {
-                    if (max(result.width, result.height) <= limit) {
-                        result = NeuralUpscaler.upscale4x(this, result) { done, total ->
-                            runOnUiThread { statusText.text = "ИИ-детали: $done/$total" }
+        if (shot.ai) {
+            try {
+                if (!NeuralUpscaler.available(this)) {
+                    info.append("Модели ИИ нет в APK (см. build.yml)\n")
+                } else {
+                    val side = max(source.width, source.height)
+                    val passes = if (side <= 256) 2 else 1
+                    val started = System.currentTimeMillis()
+                    for (pass in 0 until passes) {
+                        val current = max(result.width, result.height)
+                        val factor = if (current <= 1024) 4 else 2
+                        val out = NeuralUpscaler.upscale(this, result, factor, allowCpu = current <= 384) {
+                            progress(0.75f + 0.2f * (pass + it) / passes)
                         }
-                        info.append("ИИ-увеличение ×4 (ESRGAN)\n")
+                        if (out == null) {
+                            info.append("ИИ пропущен: NPU недоступен (${NeuralUpscaler.npuError})\n")
+                            break
+                        }
+                        result = out.bitmap
+                        info.append("ИИ ×$factor на ${out.backend}\n")
                     }
-                    limit = 256
+                    info.append("ИИ: %.1f с\n".format((System.currentTimeMillis() - started) / 1000.0))
                 }
-            } else {
-                info.append("Модели ИИ нет в APK (см. build.yml)\n")
+            } catch (e: Throwable) {
+                info.append("ИИ не сработал: ${e.message}\n")
             }
-        } catch (e: Throwable) {
-            info.append("ИИ не сработал: ${e.message}\n")
         }
         val side = max(result.width, result.height)
-        if (side >= 2048) return result
+        if (shot.zoom <= 1.001f || side >= 2048) return result
         return Bitmap.createScaledBitmap(result, result.width * 2048 / side, result.height * 2048 / side, true)
     }
 
@@ -435,12 +466,15 @@ class MainActivity : AppCompatActivity() {
         null
     }
 
-    private fun setNightMode(night: Boolean) {
-        nightMode = night
+    private fun setMode(value: Mode) {
+        mode = value
         val on = 0xFFFFD54F.toInt()
         val off = 0x99FFFFFF.toInt()
-        modePhoto.setTextColor(if (night) off else on)
-        modeNight.setTextColor(if (night) on else off)
+        modePhoto.setTextColor(if (value == Mode.PHOTO) on else off)
+        modeNight.setTextColor(if (value == Mode.NIGHT) on else off)
+        modeMoon.setTextColor(if (value == Mode.MOON) on else off)
+        captureManager.setMoonPreview(value == Mode.MOON)
+        if (value == Mode.MOON && zoom < 5f) applyZoom(10f)
     }
 
     /** Сколько кадров серии можно держать в памяти одновременно вместе с буферами слияния. */
@@ -455,50 +489,94 @@ class MainActivity : AppCompatActivity() {
         return (budget / (2L * wh)).toInt().coerceIn(1, 12)
     }
 
+    /** Кадр видоискателя для миниатюры, пока идёт обработка. */
+    private fun snapshot(): Bitmap? = previewView.getBitmap(192, 256)?.let { full ->
+        val w = (full.width / viewScale).toInt().coerceIn(8, full.width)
+        val h = (full.height / viewScale).toInt().coerceIn(8, full.height)
+        makeThumb(Bitmap.createBitmap(full, (full.width - w) / 2, (full.height - h) / 2, w, h), deviceOrientation)
+    }
+
     private fun runCapture() {
-        val night = nightMode
-        val jpegDeg = jpegOrientation() // фиксируем угол в момент нажатия
-        val format = saveFormat
-        val shotZoom = zoom
-        // Только RAW: слияния нет, хватит 3 кадров, чтобы выбрать самый резкий.
-        val memoryFrames = maxFramesForMemory(shotZoom)
-        val maxFrames = if (format.jpg) memoryFrames else minOf(3, memoryFrames)
-        val plan = captureManager.planBurst(night, maxFrames, protectHighlights = format.jpg)
-        // Для режима «только RAW» миниатюру берём из видоискателя.
-        val previewThumb = if (format.jpg) null else previewView.getBitmap(192, 256)?.let {
-            makeThumb(it, deviceOrientation)
-        }
-        statusText.text = if (night) "Ночь: держи телефон неподвижно…" else "Снимаю серию…"
+        val shot = Shot(mode, jpegOrientation(), saveFormat, zoom, aiEnabled, snapshot())
         setShutterEnabled(false)
+        postedProgress = 0f
+        thumbView.start(shot.thumb)
+        progress(0.03f)
+        if (shot.mode == Mode.MOON) captureMoon(shot) else captureSeries(shot)
+    }
+
+    private fun captureFailed(message: String?) {
+        runOnUiThread {
+            thumbView.finish(null)
+            statusText.text = "Ошибка съёмки"
+            lastCaptureInfo = "Ошибка: $message"
+            setShutterEnabled(true)
+            updateDebug()
+        }
+    }
+
+    private fun captureSeries(shot: Shot) {
+        val night = shot.mode == Mode.NIGHT
+        // Только RAW: слияния нет, хватит 3 кадров, чтобы выбрать самый резкий.
+        val memoryFrames = maxFramesForMemory(shot.zoom)
+        val maxFrames = if (shot.format.jpg) memoryFrames else minOf(3, memoryFrames)
+        val plan = captureManager.planBurst(night, maxFrames, protectHighlights = shot.format.jpg)
+        statusText.text = if (night) "Не двигайся…" else "Снимаю…"
         captureManager.captureBurst(
             frameCount = plan.frames,
             exposureTimeNs = plan.exposureNs,
             iso = plan.iso,
-            onResult = { frames -> processor.execute { processBurst(frames, plan, night, jpegDeg, format, previewThumb, shotZoom) } },
-            onError = { e ->
-                runOnUiThread {
-                    statusText.text = "Ошибка съёмки"
-                    lastCaptureInfo = "Ошибка: ${e.message}"
-                    setShutterEnabled(true)
-                    updateDebug()
+            onResult = { frames -> processor.execute { processBurst(frames, plan.note, plan.minGain, shot) } },
+            onError = { e -> captureFailed(e.message) }
+        )
+    }
+
+    /** Луна: сначала пробный кадр для замера яркости, потом серия. */
+    private fun captureMoon(shot: Shot) {
+        val (exposure, iso) = captureManager.moonExposure()
+        statusText.text = "Луна: замер…"
+        captureManager.captureBurst(
+            frameCount = 1,
+            exposureTimeNs = exposure,
+            iso = iso,
+            infinityFocus = true,
+            onResult = { test ->
+                processor.execute {
+                    try {
+                        val peak = Moon.peak(test.first(), shot.zoom)
+                        // пересвет — сильно убавляем, иначе целимся в 70% яркости
+                        val scale = if (peak >= 0.98f) 0.25f else 0.7f / peak.coerceAtLeast(0.03f)
+                        val corrected = captureManager.clampExposure((exposure * scale).toLong())
+                        val count = if (shot.format.jpg) minOf(10, maxFramesForMemory(shot.zoom)) else 3
+                        captureManager.captureBurst(
+                            frameCount = count,
+                            exposureTimeNs = corrected,
+                            iso = iso,
+                            infinityFocus = true,
+                            onResult = { frames ->
+                                val note = "%d × 1/%d с, ISO %d".format(count, 1_000_000_000L / corrected, iso)
+                                processor.execute { processBurst(frames, note, 1f, shot) }
+                            },
+                            onError = { e -> captureFailed(e.message) }
+                        )
+                    } catch (e: Exception) {
+                        captureFailed(e.message)
+                    }
                 }
-            }
+            },
+            onError = { e -> captureFailed(e.message) }
         )
     }
 
     /** Слияние серии, проявка, сохранение JPEG и DNG. Выполняется в потоке [processor]. */
-    private fun processBurst(
-        frames: MutableList<RawFrame>,
-        plan: RawBurstCaptureManager.BurstPlan,
-        night: Boolean,
-        jpegDeg: Int,
-        format: SaveFormat,
-        previewThumb: Bitmap?,
-        shotZoom: Float
-    ) {
-        runOnUiThread { statusText.text = "Обработка…" }
+    private fun processBurst(frames: MutableList<RawFrame>, note: String, minGain: Float, shot: Shot) {
+        progress(0.15f)
+        val format = shot.format
+        val shotZoom = shot.zoom
+        val jpegDeg = shot.jpegDeg
+        val night = shot.mode == Mode.NIGHT
         val info = StringBuilder()
-        info.append("Режим: ${if (night) "ночь" else "фото"}; ${plan.note}\n")
+        info.append("Режим: ${shot.mode.label}; $note\n")
         var ref: RawFrame? = null
         var bitmap: Bitmap? = null
         val t0 = System.currentTimeMillis()
@@ -509,9 +587,20 @@ class MainActivity : AppCompatActivity() {
                 // только RAW: проявка не нужна, берём самый резкий кадр
                 ref = frames.getOrNull(RawMerger.sharpestIndex(frames))
                 frames.clear()
-            } else if (count >= 1) {
+            } else if (shot.mode == Mode.MOON) {
+                val moon = Moon.stack(frames, shotZoom) { progress(0.15f + 0.6f * it) }
+                if (moon != null) {
+                    bitmap = moon.image
+                    ref = moon.ref
+                    info.append(moon.report)
+                    frames.clear()
+                } else {
+                    info.append("Луна не найдена — обычная обработка\n")
+                }
+            }
+            if (format.jpg && bitmap == null && frames.isNotEmpty()) {
                 val merged = try {
-                    RawMerger.merge(frames, count, shotZoom)
+                    RawMerger.merge(frames, count, shotZoom) { progress(0.15f + 0.35f * it) }
                 } catch (oom: OutOfMemoryError) {
                     null
                 }
@@ -521,7 +610,10 @@ class MainActivity : AppCompatActivity() {
                     info.append("Слияние: %.1f с\n".format((System.currentTimeMillis() - t0) / 1000.0))
                     bitmap = SimpleDebayer.develop(
                         merged.image, merged.ref,
-                        SimpleDebayer.Options(night = night, minGain = plan.minGain, crop = merged.crop)
+                        SimpleDebayer.Options(
+                            night = night, minGain = minGain, crop = merged.crop,
+                            progress = { progress(0.5f + 0.25f * it) }
+                        )
                     )
                 }
             }
@@ -545,12 +637,11 @@ class MainActivity : AppCompatActivity() {
             info.append("Ошибка обработки: ${e.message}\n")
         }
 
-        if (shotZoom > 1.001f) {
-            info.append("Зум: %.1f×\n".format(shotZoom))
-            bitmap = bitmap?.let {
-                try { enlarge(it, info) } catch (oom: OutOfMemoryError) { it }
-            }
+        if (shotZoom > 1.001f) info.append("Зум: %.1f×\n".format(shotZoom))
+        bitmap = bitmap?.let {
+            try { enhance(it, shot, info) } catch (oom: OutOfMemoryError) { it }
         }
+        progress(0.96f)
 
         var jpegUri: Uri? = null
         var dngUri: Uri? = null
@@ -568,13 +659,13 @@ class MainActivity : AppCompatActivity() {
                     info.append("Ошибка JPEG: ${e.message}\n")
                 }
                 info.append(if (jpegUri != null) "JPEG сохранён в галерею\n" else "Не удалось сохранить JPEG\n")
-                info.append(SimpleDebayer.lastReport).append('\n')
+                if (shot.mode != Mode.MOON) info.append(SimpleDebayer.lastReport).append('\n')
             }
             if (format.raw) {
                 // DNG опорного кадра — отдельно, чтобы его сбой не ломал JPEG.
                 dngUri = try { GallerySaver.saveDng(this, r, baseName, exif) } catch (e: Exception) { null }
                 info.append(if (dngUri != null) "DNG (опорный кадр) сохранён\n" else "DNG не сохранён\n")
-                if (thumb == null && dngUri != null) thumb = previewThumb
+                if (thumb == null && dngUri != null) thumb = shot.thumb
             }
         }
         info.append("Время обработки: %.1f с, потоков: %d".format(
@@ -590,7 +681,7 @@ class MainActivity : AppCompatActivity() {
                 else -> "Ошибка обработки"
             }
             if (savedUri != null) lastSavedUri = savedUri
-            if (thumb != null) thumbView.setImageBitmap(thumb)
+            thumbView.finish(thumb)
             setShutterEnabled(true)
             updateDebug()
         }
