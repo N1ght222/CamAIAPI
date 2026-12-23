@@ -21,6 +21,11 @@
         android:theme="@style/Theme.CamAIAPI"
         android:supportsRtl="true">
 
+        <!-- доступ к Hexagon NPU на Android 12+ -->
+        <uses-native-library
+            android:name="libcdsprpc.so"
+            android:required="false" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"
