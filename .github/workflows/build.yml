@@ -32,7 +32,9 @@ jobs:
       - name: Download AI model
         run: |
           mkdir -p app/src/main/assets
-          curl -fL --retry 3 -o app/src/main/assets/ESRGAN.tflite https://storage.googleapis.com/download.tensorflow.org/models/tflite/esrgan/ESRGAN.tflite
+          curl -fL --retry 3 -o /tmp/sr.zip https://qaihub-public-assets.s3.us-west-2.amazonaws.com/qai-hub-models/models/real_esrgan_general_x4v3/releases/v0.63.0/real_esrgan_general_x4v3-tflite-float.zip
+          unzip -o /tmp/sr.zip -d /tmp/sr
+          cp "$(find /tmp/sr -name '*.tflite' | head -n 1)" app/src/main/assets/sr.tflite
 
       - name: Build debug APK
         run: gradle assembleDebug --no-daemon
