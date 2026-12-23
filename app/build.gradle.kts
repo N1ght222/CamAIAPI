@@ -13,7 +13,11 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0"
+        ndk { abiFilters += "arm64-v8a" }
     }
+
+    // библиотеки NPU должны распаковываться на диск, иначе Hexagon их не увидит
+    packaging { jniLibs { useLegacyPackaging = true } }
 
     buildTypes {
         release {
@@ -30,6 +34,8 @@ android {
 }
 
 dependencies {
+    implementation("com.qualcomm.qti:qnn-runtime:2.34.0")
+    implementation("com.qualcomm.qti:qnn-litert-delegate:2.34.0")
     implementation("com.google.ai.edge.litert:litert:1.4.1")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
