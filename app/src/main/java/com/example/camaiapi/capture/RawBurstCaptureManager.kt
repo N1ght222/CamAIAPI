@@ -315,14 +315,49 @@ class RawBurstCaptureManager(context: Context) {
         return previewZoom
     }
 
+    private var moonPreview = false
+
+    fun setMoonPreview(on: Boolean) {
+        moonPreview = on
+        try {
+            startPreview()
+        } catch (e: Exception) {
+            Log.w("RawBurstCapture", "не удалось переключить режим луны: $e")
+        }
+    }
+
+    /** Выдержка не длиннее 1/30 с (дрожание рук) и в пределах сенсора. */
+    fun clampExposure(ns: Long): Long {
+        val range = exposureRangeNs ?: return ns
+        return ns.coerceIn(range.first, maxOf(range.first, minOf(33_000_000L, range.last)))
+    }
+
+    /** Стартовые настройки для луны: 1/2000 с, ISO 100. */
+    fun moonExposure(): Pair<Long, Int> {
+        val range = isoRange
+        val iso = if (range == null) 100 else 100.coerceIn(range.first, range.last)
+        return clampExposure(500_000L) to iso
+    }
+
     private fun startPreview() {
         val device = cameraDevice ?: return
         val session = captureSession ?: return
         val surface = previewSurface ?: return
         val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
             addTarget(surface)
-            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            if (moonPreview && manualSensorSupported) {
+                // луна яркая: короткая выдержка, иначе на экране белое пятно
+                val (exposure, iso) = moonExposure()
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposure)
+                set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                set(CaptureRequest.SENSOR_FRAME_DURATION, 33_000_000L)
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                set(CaptureRequest.LENS_FOCUS_DISTANCE, 0f)
+            } else {
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            }
             characteristicsStatic?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.let { a ->
                 val w = (a.width() / previewZoom).toInt()
                 val h = (a.height() / previewZoom).toInt()
@@ -342,6 +377,7 @@ class RawBurstCaptureManager(context: Context) {
         frameCount: Int,
         exposureTimeNs: Long = 0L,
         iso: Int = 0,
+        infinityFocus: Boolean = false,
         onResult: (MutableList<RawFrame>) -> Unit,
         onError: (Throwable) -> Unit
     ) {
@@ -374,7 +410,12 @@ class RawBurstCaptureManager(context: Context) {
                     set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                     set(CaptureRequest.CONTROL_AE_LOCK, true)
                 }
-                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                if (infinityFocus) {
+                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                    set(CaptureRequest.LENS_FOCUS_DISTANCE, 0f)
+                } else {
+                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                }
                 if (lensShadingMapSupported) {
                     // Карта виньетирования: нужна и нашему проявщику, и DngCreator (GainMap в DNG).
                     set(
