@@ -36,7 +36,9 @@ import com.example.camaiapi.capture.RawBurstCaptureManager.RawFrame
 import com.example.camaiapi.process.GallerySaver
 import com.example.camaiapi.process.Moon
 import com.example.camaiapi.video.Luts
-import android.app.AlertDialog
+import com.example.camaiapi.ui.BottomSheet
+import com.example.camaiapi.ui.LutStrip
+import com.example.camaiapi.ui.LutPreview
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.IntentFilter
@@ -90,6 +92,7 @@ class MainActivity : AppCompatActivity() {
     private var engine = Engine.NPU
     private var lutName = "Без LUT"
     private lateinit var lutButton: TextView
+    private var lutStrip: LutStrip? = null
     private var capturing = false
     private val lutDir by lazy { File(filesDir, "luts") }
 
@@ -236,6 +239,10 @@ class MainActivity : AppCompatActivity() {
         engine = Engine.values().firstOrNull { it.name == preferences.getString("engine", null) } ?: Engine.NPU
         showAiState()
         aiButton.setOnClickListener { pickEngine() }
+        formatButton = findViewById(R.id.formatButton)
+        saveFormat = SaveFormat.values().firstOrNull { it.name == preferences.getString("format", null) } ?: SaveFormat.RAW_JPG
+        formatButton.text = saveFormat.label
+        formatButton.setOnClickListener { pickFormat() }
         lutButton = findViewById(R.id.lutButton)
         selectLut(preferences.getString("lut", null) ?: "Без LUT")
         lutButton.setOnClickListener { pickLut() }
@@ -381,32 +388,86 @@ class MainActivity : AppCompatActivity() {
         aiButton.setTextColor(if (engine == Engine.OFF) 0x99FFFFFF.toInt() else 0xFFFFD54F.toInt())
     }
 
-    private fun pickEngine() {
-        val all = Engine.values()
-        AlertDialog.Builder(this).setTitle("ИИ-дорисовка")
-            .setSingleChoiceItems(all.map { it.title }.toTypedArray(), engine.ordinal) { dialog, i ->
-                engine = all[i]
-                showAiState()
-                getPreferences(MODE_PRIVATE).edit().putString("engine", engine.name).apply()
-                dialog.dismiss()
-                if (engine != Engine.OFF && Build.VERSION.SDK_INT >= 33) {
-                    notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+    private fun pickFormat() {
+        val sheet = BottomSheet(this, "Формат снимка")
+        val descriptions = listOf(
+            "Обработанный JPG и RAW (DNG) рядом",
+            "Только DNG для редактора, без обработки и ИИ",
+            "Только готовое фото"
+        )
+        sheet.show {
+            SaveFormat.values().forEachIndexed { i, value ->
+                card(value.label, descriptions[i], value == saveFormat) {
+                    saveFormat = value
+                    formatButton.text = value.label
+                    getPreferences(MODE_PRIVATE).edit().putString("format", value.name).apply()
+                    dismiss()
                 }
-            }.show()
+            }
+        }
+    }
+
+    private fun selectEngine(value: Engine) {
+        engine = value
+        showAiState()
+        getPreferences(MODE_PRIVATE).edit().putString("engine", engine.name).apply()
+        if (engine != Engine.OFF && Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    private fun pickEngine() {
+        val sheet = BottomSheet(this, "ИИ-дорисовка")
+        fun BottomSheet.build() {
+            fun choose(value: Engine) {
+                selectEngine(value)
+                clear()
+                build()
+            }
+            val x4 = engine == Engine.NPU || engine == Engine.GPU || engine == Engine.CPU
+            val downloaded = File(filesDir, "models/adcsr_x4.onnx").exists()
+            card("Real-ESRGAN x4plus", "Быстрая. Убирает шум и подчёркивает детали", x4) {
+                if (!x4) choose(Engine.NPU)
+            }
+            if (x4) {
+                section("Где считать")
+                val processors = listOf(Engine.NPU, Engine.GPU, Engine.CPU)
+                segmented(listOf("Hexagon", "GPU", "CPU"), processors.indexOf(engine)) { choose(processors[it]) }
+            }
+            card(
+                "AdcSR · диффузия",
+                "Дорисовывает фактуры. CPU, долго. " + if (downloaded) "Модель скачана" else "Скачает 914 МБ",
+                engine == Engine.ADCSR
+            ) { choose(Engine.ADCSR) }
+            card("Без ИИ", "Только склейка кадров и шумодав", engine == Engine.OFF) { choose(Engine.OFF) }
+        }
+        sheet.show { build() }
     }
 
     private fun selectLut(name: String) {
         lutName = name
         lutButton.text = if (name == "Без LUT") "LUT" else name
         getPreferences(MODE_PRIVATE).edit().putString("lut", name).apply()
+        LutPreview.apply(previewView, Luts.load(lutDir, name))
     }
 
+    /** Открывает и закрывает ленту LUT с миниатюрами текущего кадра. */
     private fun pickLut() {
-        val names = Luts.names(lutDir) + "+ Загрузить свой .cube"
-        AlertDialog.Builder(this).setTitle("LUT для фото")
-            .setItems(names.toTypedArray()) { _, i ->
-                if (i == names.lastIndex) lutImport.launch(arrayOf("*/*")) else selectLut(names[i])
-            }.show()
+        val parent = previewView.parent as ViewGroup
+        lutStrip?.let {
+            parent.removeView(it)
+            lutStrip = null
+            zoomControl.visibility = View.VISIBLE
+            return
+        }
+        val frame = previewView.getBitmap(90, 120) ?: return
+        val strip = LutStrip(this)
+        lutStrip = strip
+        zoomControl.visibility = View.GONE
+        parent.addView(strip, FrameLayout.LayoutParams(-1, -2, android.view.Gravity.BOTTOM))
+        strip.show(frame, lutDir, lutName, { selectLut(it) }, { lutImport.launch(arrayOf("*/*")) })
     }
 
     private fun progress(value: Float, note: String = "") {
@@ -635,8 +696,12 @@ class MainActivity : AppCompatActivity() {
 
     /** Луна: сначала пробный кадр для замера яркости, потом серия. */
     private fun captureMoon(shot: Shot) {
-        val (exposure, iso) = captureManager.moonExposure()
         statusText.text = "Луна: замер…"
+        val (exposure, iso) = captureManager.moonExposure()
+        measureMoon(shot, exposure, iso, 0)
+    }
+
+    private fun measureMoon(shot: Shot, exposure: Long, iso: Int, attempt: Int) {
         captureManager.captureBurst(
             frameCount = 1,
             exposureTimeNs = exposure,
@@ -646,8 +711,13 @@ class MainActivity : AppCompatActivity() {
                 processor.execute {
                     try {
                         val peak = Moon.peak(test.first(), shot.zoom)
+                        if (peak >= 0.98f && attempt < 3) {
+                            // пересвет: замер бесполезен, сильно убавляем и меряем снова
+                            measureMoon(shot, captureManager.clampExposure(exposure / 5), iso, attempt + 1)
+                            return@execute
+                        }
                         // пересвет — сильно убавляем, иначе целимся в 70% яркости
-                        val scale = if (peak >= 0.98f) 0.25f else 0.7f / peak.coerceAtLeast(0.03f)
+                        val scale = (0.7f / peak.coerceAtLeast(0.03f)).coerceIn(0.25f, 4f)
                         val corrected = captureManager.clampExposure((exposure * scale).toLong())
                         val count = if (shot.format.jpg) minOf(10, maxFramesForMemory(shot.zoom)) else 3
                         captureManager.captureBurst(
