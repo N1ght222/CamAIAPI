@@ -80,7 +80,8 @@ class VideoActivity : Activity(), SurfaceHolder.Callback {
     private var fps = 30
     private var hevc = true
     private var quality = 1
-    private var stabilize = true
+    private var stabilization = 2 // 0 — выкл, 1 — системная, 2 — Super Steady
+    private var steady: Stabilizer? = null
     private var denoise = true
     private var longExposure = false
     private val longSide get() = shortSide * 16 / 9
@@ -182,7 +183,8 @@ class VideoActivity : Activity(), SurfaceHolder.Callback {
 
     private fun start() {
         if (!resumed || !surfaceReady || renderer != null) return
-        renderer = VideoRenderer(view.holder.surface, shortSide, longSide) { target -> main.post { openCamera(target) } }.also {
+        steady = if (stabilization == 2) createStabilizer()?.also { it.start() } else null
+        renderer = VideoRenderer(view.holder.surface, shortSide, longSide, steady) { target -> main.post { openCamera(target) } }.also {
             it.light = light
             it.denoise = denoise
             it.setLut(loadLut(lutName))
@@ -194,6 +196,7 @@ class VideoActivity : Activity(), SurfaceHolder.Callback {
         session?.close(); session = null
         camera?.close(); camera = null
         renderer?.release(); renderer = null
+        steady?.release(); steady = null
     }
 
     @SuppressLint("MissingPermission")
@@ -223,7 +226,7 @@ class VideoActivity : Activity(), SurfaceHolder.Callback {
                                 if (range != null) request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
                                 request.set(
                                     CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                                    if (stabilize) CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                                    if (stabilization == 1) CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
                                     else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
                                 )
                                 s.setRepeatingRequest(request.build(), null, main)
@@ -369,9 +372,26 @@ class VideoActivity : Activity(), SurfaceHolder.Callback {
         fps = p.getInt("fps", 30)
         hevc = p.getBoolean("hevc", true)
         quality = p.getInt("quality", 1)
-        stabilize = p.getBoolean("stabilize", true)
+        stabilization = p.getInt("stab", 2)
         denoise = p.getBoolean("denoise", true)
         longExposure = p.getBoolean("long", false)
+    }
+
+    private fun createStabilizer(): Stabilizer? {
+        val manager = getSystemService(CAMERA_SERVICE) as CameraManager
+        val id = manager.cameraIdList.firstOrNull {
+            manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+        } ?: return null
+        val chars = manager.getCameraCharacteristics(id)
+        val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: return null
+        val sensor = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return null
+        val realtime = chars.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+            CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
+        // длинная сторона кадра соответствует ширине сенсора
+        return Stabilizer(
+            this, focal / sensor.width * longSide, shortSide, longSide,
+            if (fps >= 60) 0.025f else 0.05f, realtime
+        )
     }
 
     private fun bitrate(): Int {
@@ -414,7 +434,7 @@ class VideoActivity : Activity(), SurfaceHolder.Callback {
             fun changed() {
                 getPreferences(MODE_PRIVATE).edit()
                     .putInt("size", shortSide).putInt("fps", fps).putBoolean("hevc", hevc).putInt("quality", quality)
-                    .putBoolean("stabilize", stabilize).putBoolean("denoise", denoise).putBoolean("long", longExposure)
+                    .putInt("stab", stabilization).putBoolean("denoise", denoise).putBoolean("long", longExposure)
                     .apply()
                 // камеру и OpenGL перезапускаем с новыми параметрами
                 stop()
@@ -432,7 +452,8 @@ class VideoActivity : Activity(), SurfaceHolder.Callback {
             section("Качество (битрейт)")
             segmented(listOf("Экономное", "Высокое", "Максимум"), quality) { quality = it; changed() }
             section("Стабилизация")
-            segmented(switch, if (stabilize) 1 else 0) { stabilize = it == 1; changed() }
+            segmented(listOf("Выкл", "Системная", "Super Steady"), stabilization) { stabilization = it; changed() }
+            note("Super Steady работает в любом разрешении и fps (по гироскопу), обрезает края на 17%")
             section("Шумодав по времени")
             segmented(switch, if (denoise) 1 else 0) { denoise = it == 1; changed() }
             section("Длинная выдержка в темноте (светлее, но смаз)")
