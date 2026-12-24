@@ -80,6 +80,20 @@
             android:textSize="12sp"
             android:visibility="gone" />
 
+        <TextView
+            android:id="@+id/lutButton"
+            android:layout_width="wrap_content"
+            android:layout_height="32dp"
+            android:layout_gravity="top|end"
+            android:layout_margin="10dp"
+            android:background="@drawable/bg_chip"
+            android:gravity="center"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:text="LUT"
+            android:textColor="#FFFFFF"
+            android:textSize="12sp" />
+
         <com.example.camaiapi.ui.ZoomControlView
             android:id="@+id/zoomControl"
             android:layout_width="match_parent"
