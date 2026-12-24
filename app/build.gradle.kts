@@ -20,6 +20,8 @@ android {
     packaging { jniLibs { useLegacyPackaging = true } }
 
     buildTypes {
+        // отладочная сборка считает фото в разы медленнее, поэтому отладку выключаем
+        getByName("debug") { isDebuggable = false }
         release {
             isMinifyEnabled = false
         }
