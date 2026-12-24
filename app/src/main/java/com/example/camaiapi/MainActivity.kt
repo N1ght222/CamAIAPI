@@ -35,7 +35,12 @@ import com.example.camaiapi.capture.RawBurstCaptureManager
 import com.example.camaiapi.capture.RawBurstCaptureManager.RawFrame
 import com.example.camaiapi.process.GallerySaver
 import com.example.camaiapi.process.Moon
-import com.example.camaiapi.process.NeuralUpscaler
+import com.example.camaiapi.video.Luts
+import android.app.AlertDialog
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
+import java.io.File
 import com.example.camaiapi.ui.ProgressThumbView
 import com.example.camaiapi.ui.ZoomControlView
 import com.example.camaiapi.video.VideoActivity
@@ -67,14 +72,64 @@ class MainActivity : AppCompatActivity() {
     /** Настройки снимка, зафиксированные в момент нажатия на затвор. */
     private class Shot(
         val mode: Mode, val jpegDeg: Int, val format: SaveFormat,
-        val zoom: Float, val ai: NeuralUpscaler.Backend?, val thumb: Bitmap?
+        val zoom: Float, val ai: Engine, val lut: String, val thumb: Bitmap?
     )
 
     private var saveFormat = SaveFormat.RAW_JPG
     private lateinit var formatButton: TextView
     private lateinit var aiButton: TextView
     private lateinit var zoomControl: ZoomControlView
-    private var aiBackend: NeuralUpscaler.Backend? = NeuralUpscaler.Backend.NPU
+    private enum class Engine(val chip: String, val title: String) {
+        NPU("ИИ NPU", "Real-ESRGAN x4plus · Hexagon"),
+        GPU("ИИ GPU", "Real-ESRGAN x4plus · GPU"),
+        CPU("ИИ CPU", "Real-ESRGAN x4plus · CPU"),
+        ADCSR("AdcSR", "AdcSR, диффузия · CPU, долго (скачает 914 МБ)"),
+        OFF("ИИ выкл", "Без ИИ")
+    }
+
+    private var engine = Engine.NPU
+    private var lutName = "Без LUT"
+    private lateinit var lutButton: TextView
+    private var capturing = false
+    private val lutDir by lazy { File(filesDir, "luts") }
+
+    private val notificationPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    private val lutImport = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            try {
+                selectLut(Luts.importCube(this, uri, lutDir))
+            } catch (e: Exception) {
+                statusText.text = "LUT не подошёл: ${e.message}"
+            }
+        }
+    }
+
+    /** Ход и результат ИИ из процесса :ai. */
+    private val aiReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (capturing) return
+            val text = intent.getStringExtra("text") ?: ""
+            if (!intent.getBooleanExtra("done", false)) {
+                thumbView.progressTo(intent.getFloatExtra("progress", 0f))
+                statusText.text = text
+                return
+            }
+            val uri = intent.getStringExtra("uri")?.let { Uri.parse(it) }
+            var thumb: Bitmap? = null
+            if (uri != null) {
+                lastSavedUri = uri
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    thumb = try { contentResolver.loadThumbnail(uri, Size(256, 256), null) } catch (e: Exception) { null }
+                }
+            }
+            thumbView.finish(thumb)
+            lastCaptureInfo += "\n$text"
+            statusText.text = if (uri != null) "ИИ готово ✓" else "ИИ не удался (см. i)"
+            updateDebug()
+        }
+    }
     private lateinit var modeMacro: TextView
     private var focusRing: View? = null
     private var zoom = 1f
@@ -177,26 +232,16 @@ class MainActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.modeVideo).setOnClickListener {
             startActivity(Intent(this, VideoActivity::class.java))
         }
-        // по кругу: Hexagon → GPU → CPU → выключено
-        val choices = listOf(NeuralUpscaler.Backend.NPU, NeuralUpscaler.Backend.GPU, NeuralUpscaler.Backend.CPU, null)
-        val savedAi = getPreferences(MODE_PRIVATE).getString("aiBackend", "NPU")
-        aiBackend = NeuralUpscaler.Backend.values().firstOrNull { it.name == savedAi }
+        val preferences = getPreferences(MODE_PRIVATE)
+        engine = Engine.values().firstOrNull { it.name == preferences.getString("engine", null) } ?: Engine.NPU
         showAiState()
-        aiButton.setOnClickListener {
-            aiBackend = choices[(choices.indexOf(aiBackend) + 1) % choices.size]
-            showAiState()
-            getPreferences(MODE_PRIVATE).edit().putString("aiBackend", aiBackend?.name ?: "OFF").apply()
-        }
-        formatButton = findViewById(R.id.formatButton)
-        val stored = getPreferences(MODE_PRIVATE).getString("format", null)
-        saveFormat = SaveFormat.values().firstOrNull { it.name == stored } ?: SaveFormat.RAW_JPG
-        formatButton.text = saveFormat.label
-        formatButton.setOnClickListener {
-            val all = SaveFormat.values()
-            saveFormat = all[(saveFormat.ordinal + 1) % all.size]
-            formatButton.text = saveFormat.label
-            getPreferences(MODE_PRIVATE).edit().putString("format", saveFormat.name).apply()
-        }
+        aiButton.setOnClickListener { pickEngine() }
+        lutButton = findViewById(R.id.lutButton)
+        selectLut(preferences.getString("lut", null) ?: "Без LUT")
+        lutButton.setOnClickListener { pickLut() }
+        ContextCompat.registerReceiver(
+            this, aiReceiver, IntentFilter(AiService.ACTION), ContextCompat.RECEIVER_NOT_EXPORTED
+        )
         captureManager = RawBurstCaptureManager(this)
         setupZoom()
         setMode(Mode.PHOTO)
@@ -332,9 +377,36 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showAiState() {
-        val backend = aiBackend
-        aiButton.text = if (backend == null) "ИИ выкл" else "ИИ ${backend.label}"
-        aiButton.setTextColor(if (backend == null) 0x99FFFFFF.toInt() else 0xFFFFD54F.toInt())
+        aiButton.text = engine.chip
+        aiButton.setTextColor(if (engine == Engine.OFF) 0x99FFFFFF.toInt() else 0xFFFFD54F.toInt())
+    }
+
+    private fun pickEngine() {
+        val all = Engine.values()
+        AlertDialog.Builder(this).setTitle("ИИ-дорисовка")
+            .setSingleChoiceItems(all.map { it.title }.toTypedArray(), engine.ordinal) { dialog, i ->
+                engine = all[i]
+                showAiState()
+                getPreferences(MODE_PRIVATE).edit().putString("engine", engine.name).apply()
+                dialog.dismiss()
+                if (engine != Engine.OFF && Build.VERSION.SDK_INT >= 33) {
+                    notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }.show()
+    }
+
+    private fun selectLut(name: String) {
+        lutName = name
+        lutButton.text = if (name == "Без LUT") "LUT" else name
+        getPreferences(MODE_PRIVATE).edit().putString("lut", name).apply()
+    }
+
+    private fun pickLut() {
+        val names = Luts.names(lutDir) + "+ Загрузить свой .cube"
+        AlertDialog.Builder(this).setTitle("LUT для фото")
+            .setItems(names.toTypedArray()) { _, i ->
+                if (i == names.lastIndex) lutImport.launch(arrayOf("*/*")) else selectLut(names[i])
+            }.show()
     }
 
     private fun progress(value: Float, note: String = "") {
@@ -344,37 +416,6 @@ class MainActivity : AppCompatActivity() {
             thumbView.progressTo(value)
             statusText.text = "${(value * 100).toInt()}% $note"
         }
-    }
-
-    /** ИИ-дорисовка (если включена) и доведение зум-снимка минимум до 2048 px. */
-    private fun enhance(source: Bitmap, shot: Shot, info: StringBuilder): Bitmap {
-        var result = source
-        val backend = shot.ai
-        if (backend != null) {
-            try {
-                if (!NeuralUpscaler.available(this)) {
-                    info.append("Модели ИИ нет в APK (см. build.yml)\n")
-                } else {
-                    // один проход: повторный делает картинку пластиковой
-                    val factor = if (max(source.width, source.height) <= 1024) 4 else 2
-                    val started = System.currentTimeMillis()
-                    var first = 0L
-                    var firstDone = 0f
-                    result = NeuralUpscaler.upscale(this, source, factor, backend) {
-                        val now = System.currentTimeMillis()
-                        if (first == 0L) { first = now; firstDone = it }
-                        val left = if (it > firstDone) ((now - first) / (it - firstDone) * (1 - it) / 1000).toInt() else -1
-                        progress(0.6f + 0.35f * it, if (left >= 0) "• ИИ ещё ~$left с" else "• ИИ")
-                    }
-                    info.append("ИИ x4plus ×$factor на ${backend.label}: %.1f с\n".format((System.currentTimeMillis() - started) / 1000.0))
-                }
-            } catch (e: Throwable) {
-                info.append("ИИ на ${backend.label} не запустился: ${e.message}\n")
-            }
-        }
-        val side = max(result.width, result.height)
-        if (shot.zoom <= 1.001f || side >= 2048) return result
-        return Bitmap.createScaledBitmap(result, result.width * 2048 / side, result.height * 2048 / side, true)
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -556,7 +597,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun runCapture() {
-        val shot = Shot(mode, jpegOrientation(), saveFormat, zoom, aiBackend, snapshot())
+        capturing = true
+        val shot = Shot(mode, jpegOrientation(), saveFormat, zoom, engine, lutName, snapshot())
         setShutterEnabled(false)
         postedProgress = 0f
         thumbView.start(shot.thumb)
@@ -566,6 +608,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun captureFailed(message: String?) {
         runOnUiThread {
+            capturing = false
             thumbView.finish(null)
             statusText.text = "Ошибка съёмки"
             lastCaptureInfo = "Ошибка: $message"
@@ -671,8 +714,8 @@ class MainActivity : AppCompatActivity() {
                         merged.image, merged.ref,
                         SimpleDebayer.Options(
                             night = night, minGain = minGain, crop = merged.crop,
-                            denoiseStrength = if (shot.ai != null) 0.5f else 1f,
-                            progress = { progress(0.4f + 0.2f * it) }
+                            denoiseStrength = if (shot.ai != Engine.OFF) 0.5f else 1f,
+                            progress = { progress(0.4f + 0.5f * it) }
                         )
                     )
                 }
@@ -698,19 +741,41 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (shotZoom > 1.001f) info.append("Зум: %.1f×\n".format(shotZoom))
-        bitmap = bitmap?.let {
-            try { enhance(it, shot, info) } catch (oom: OutOfMemoryError) { it }
+        // кадр для ИИ сохраняем в файл: дальше его подхватит отдельный процесс, когда память уже свободна
+        var aiInput: File? = null
+        bitmap = bitmap?.let { native ->
+            try {
+                if (shot.ai != Engine.OFF) {
+                    val file = File(cacheDir, "ai_$t0.png")
+                    file.outputStream().use { native.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                    aiInput = file
+                }
+                var out = native
+                val side = max(out.width, out.height)
+                if (shotZoom > 1.001f && side < 2048) {
+                    out = Bitmap.createScaledBitmap(out, out.width * 2048 / side, out.height * 2048 / side, true)
+                }
+                Luts.load(lutDir, shot.lut)?.let { out = Luts.apply(out, it) }
+                out
+            } catch (oom: OutOfMemoryError) {
+                info.append("Не хватило памяти на LUT/увеличение\n")
+                native
+            }
         }
         progress(0.96f)
 
         var jpegUri: Uri? = null
         var dngUri: Uri? = null
         var thumb: Bitmap? = null
+        var aiName: String? = null
+        var aiExif = 1
         val r = ref
         val bmp = bitmap
         if (r != null) {
             val baseName = "camaiapi_${System.currentTimeMillis()}"
             val exif = exifOrientationFor(jpegDeg)
+            aiName = baseName
+            aiExif = exif
             if (format.jpg && bmp != null) {
                 try {
                     jpegUri = GallerySaver.saveJpeg(this, bmp, baseName, exif)
@@ -742,12 +807,29 @@ class MainActivity : AppCompatActivity() {
             }
             if (savedUri != null) lastSavedUri = savedUri
             thumbView.finish(thumb)
+            capturing = false
+            val input = aiInput
+            val name = aiName
+            if (input != null && name != null && jpegUri != null) {
+                // обычный снимок уже в галерее; ИИ-копия появится рядом
+                thumbView.start(thumb)
+                statusText.text = "ИИ запускается…"
+                try {
+                    AiService.start(this, input, name, aiExif, shot.ai.name, shot.lut, if (shotZoom > 1.001f) 2048 else 0)
+                } catch (e: Exception) {
+                    thumbView.finish(thumb)
+                    lastCaptureInfo += "\nИИ не запустился: ${e.message}"
+                }
+            } else {
+                input?.delete()
+            }
             setShutterEnabled(true)
             updateDebug()
         }
     }
 
     override fun onDestroy() {
+        unregisterReceiver(aiReceiver)
         super.onDestroy()
         processor.shutdown()
         captureManager.close()
