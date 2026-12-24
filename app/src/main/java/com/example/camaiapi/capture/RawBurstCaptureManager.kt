@@ -442,6 +442,9 @@ class RawBurstCaptureManager(context: Context) {
      * Снимает [frameCount] RAW-кадров на уже открытой сессии (после open()).
      * [onResult] вызывается один раз с готовым списком, отсортированным по времени съёмки.
      */
+    /** Сообщает (снято, всего) после каждого кадра серии. */
+    @Volatile var onFrame: ((Int, Int) -> Unit)? = null
+
     fun captureBurst(
         frameCount: Int,
         exposureTimeNs: Long = 0L,
@@ -656,6 +659,7 @@ class RawBurstCaptureManager(context: Context) {
             noiseProfile = meta.noiseProfile
         )
         readyFrames.add(frame)
+        onFrame?.invoke(readyFrames.size, expectedFrameCount)
         if (readyFrames.size >= expectedFrameCount && !burstFinished) {
             burstFinished = true
             val sorted = readyFrames.sortedBy { it.timestampNanos }.toMutableList()
