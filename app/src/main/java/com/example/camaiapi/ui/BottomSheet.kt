@@ -61,21 +61,11 @@ class BottomSheet(private val context: Context, private val title: String) {
         add(card)
     }
 
-    fun segmented(options: List<String>, selected: Int, onSelect: (Int) -> Unit) {
-        val row = LinearLayout(context).apply {
-            setPadding(dp(3), dp(3), dp(3), dp(3))
-            background = round(0x1FFFFFFF, 12)
-        }
-        options.forEachIndexed { i, text ->
-            val item = label(text, 14f, if (i == selected) Color.BLACK else Color.WHITE, i == selected).apply {
-                gravity = Gravity.CENTER
-                setPadding(dp(4), dp(9), dp(4), dp(9))
-                if (i == selected) background = round(accent, 10)
-                setOnClickListener { onSelect(i) }
-            }
-            row.addView(item, LinearLayout.LayoutParams(0, -2, 1f))
-        }
-        add(row)
+    fun note(text: String) = add(label(text, 13f, 0xB3FFFFFF.toInt()), 6)
+
+    /** Ползунок-переключатель; [active] = false — показан, но не двигается. */
+    fun segmented(options: List<String>, selected: Int, active: Boolean = true, onSelect: (Int) -> Unit) {
+        add(SliderSelector(context, options, selected, active, onSelect))
     }
 
     fun dismiss() = dialog.dismiss()
