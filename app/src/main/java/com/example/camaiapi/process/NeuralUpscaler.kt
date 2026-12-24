@@ -12,7 +12,6 @@ import java.nio.channels.Channels
 object NeuralUpscaler {
     private const val MODEL = "sr.tflite" // скачивается при сборке, см. build.yml
     private const val PAD = 12
-    private const val DETAIL = 0.5f // сколько настоящей микротекстуры снимка вернуть поверх ИИ
 
     enum class Backend(val label: String) { NPU("Hexagon"), GPU("GPU"), CPU("CPU") }
 
@@ -32,7 +31,11 @@ object NeuralUpscaler {
      * Увеличивает [source] в [factor] раз (2 или 4). Модель всегда считает x4, для x2 результат усредняется.
      * Бросает исключение, если выбранный процессор не смог запустить модель.
      */
-    fun upscale(context: Context, source: Bitmap, factor: Int, backend: Backend, onProgress: (Float) -> Unit): Bitmap {
+    /** [amount] — сколько настоящей микротекстуры снимка вернуть поверх ИИ. */
+    fun upscale(
+        context: Context, source: Bitmap, factor: Int, backend: Backend, amount: Float,
+        onProgress: (Float) -> Unit
+    ): Bitmap {
         val model = loadModel(context)
         var delegate: QnnDelegate? = null
         var net: Interpreter? = null
@@ -59,7 +62,7 @@ object NeuralUpscaler {
             }
             val interpreter = Interpreter(model, options)
             net = interpreter
-            return process(interpreter, source, factor, onProgress)
+            return process(interpreter, source, factor, amount, onProgress)
         } finally {
             net?.close()
             delegate?.close()
@@ -83,7 +86,9 @@ object NeuralUpscaler {
         }
     }
 
-    private fun process(net: Interpreter, source: Bitmap, factor: Int, onProgress: (Float) -> Unit): Bitmap {
+    private fun process(
+        net: Interpreter, source: Bitmap, factor: Int, amount: Float, onProgress: (Float) -> Unit
+    ): Bitmap {
         val shape = net.getInputTensor(0).shape()
         val nchw = shape[1] == 3
         val tileIn = shape[2]
@@ -151,7 +156,7 @@ object NeuralUpscaler {
                     val x0 = fx.toInt()
                     val x1 = minOf(x0 + 1, w - 1)
                     val wx = fx - x0
-                    val add = DETAIL * (
+                    val add = amount * (
                         (detail[y0 * w + x0] * (1 - wx) + detail[y0 * w + x1] * wx) * (1 - wy) +
                             (detail[y1 * w + x0] * (1 - wx) + detail[y1 * w + x1] * wx) * wy
                         )

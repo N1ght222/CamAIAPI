@@ -29,6 +29,8 @@ object SimpleDebayer {
         val crop: FloatArray? = null,
         /** Сила шумодава. Перед ИИ ослабляем: он чистит шум сам, а стёртые детали уже не вернуть. */
         val denoiseStrength: Float = 1f,
+        /** Сила резкости проявки. */
+        val sharpen: Float = 0.7f,
         /** Ход проявки от 0 до 1. */
         val progress: (Float) -> Unit = {}
     )
@@ -277,8 +279,8 @@ object SimpleDebayer {
                         val diff = ydn - mean
                         val thr = 2f * Denoise.sigmaAt(sigmaF, ydn) // не усиливать зерно
                         val detail = diff - diff.coerceIn(-thr, thr)
-                        val limit = 0.15f * max(ydn, 0f) + 0.005f
-                        ysh = max(ydn + (0.7f * detail).coerceIn(-limit, limit), 0f)
+                        val limit = (0.15f * max(ydn, 0f) + 0.005f) * max(1f, opt.sharpen / 0.7f)
+                        ysh = max(ydn + (opt.sharpen * detail).coerceIn(-limit, limit), 0f)
                     }
 
                     var lg = local.at(bx * invW, by * invH)
