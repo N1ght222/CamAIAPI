@@ -17,13 +17,85 @@ enum class Quality(
     val texture: Float,      // возврат микротекстуры поверх x4plus
     val output: Float        // резкость результата ИИ
 ) {
-    LOW("Low", 1.2f, 0.9f, 0.4f, 1024, 384, 0.3f, 0f),
-    MEDIUM("Medium", 1.0f, 0.6f, 0.7f, 1536, 640, 0.6f, 0.25f),
-    HIGH("High", 0.7f, 0.35f, 1.1f, 2048, 1024, 0.9f, 0.5f),
-    ULTRA("Ultra Pro Res", 0.45f, 0.15f, 1.5f, 2048, 1152, 1.2f, 0.8f)
+    LOW("Low", 1.2f, 0.9f, 0.4f, 1024, 384, 0.1f, 0.2f),
+    MEDIUM("Medium", 1.0f, 0.75f, 0.7f, 1536, 640, 0.2f, 0.45f),
+    HIGH("High", 0.85f, 0.65f, 0.9f, 2048, 1024, 0.3f, 0.7f),
+    ULTRA("Ultra Pro Res", 0.7f, 0.55f, 1.1f, 2048, 1152, 0.4f, 0.95f)
 }
 
 object Sharpen {
+    /** Бикубическое увеличение (Catmull-Rom): заметно чётче системного билинейного. */
+    fun resize(source: Bitmap, width: Int, height: Int): Bitmap {
+        val w = source.width
+        val h = source.height
+        val input = IntArray(w * h)
+        source.getPixels(input, 0, w, 0, 0, w, h)
+
+        fun weights(t: Float) = floatArrayOf(
+            ((-0.5f * t + 1f) * t - 0.5f) * t,
+            (1.5f * t - 2.5f) * t * t + 1f,
+            ((-1.5f * t + 2f) * t + 0.5f) * t,
+            (0.5f * t - 0.5f) * t * t
+        )
+
+        // сначала по горизонтали, потом по вертикали
+        val middle = FloatArray(width * h * 3)
+        Parallel.forRange(width) { from, until ->
+            for (x in from until until) {
+                val sx = (x + 0.5f) * w / width - 0.5f
+                val x0 = kotlin.math.floor(sx).toInt()
+                val k = weights(sx - x0)
+                for (y in 0 until h) for (c in 0 until 3) {
+                    var v = 0f
+                    for (i in 0 until 4) {
+                        val p = input[y * w + (x0 + i - 1).coerceIn(0, w - 1)]
+                        v += k[i] * ((p shr (16 - 8 * c)) and 255)
+                    }
+                    middle[(y * width + x) * 3 + c] = v
+                }
+            }
+        }
+        val output = IntArray(width * height)
+        Parallel.forRange(height) { from, until ->
+            for (y in from until until) {
+                val sy = (y + 0.5f) * h / height - 0.5f
+                val y0 = kotlin.math.floor(sy).toInt()
+                val k = weights(sy - y0)
+                for (x in 0 until width) {
+                    var color = 0xFF
+                    for (c in 0 until 3) {
+                        var v = 0f
+                        for (i in 0 until 4) v += k[i] * middle[((y0 + i - 1).coerceIn(0, h - 1) * width + x) * 3 + c]
+                        color = (color shl 8) or (v + 0.5f).toInt().coerceIn(0, 255)
+                    }
+                    output[y * width + x] = color
+                }
+            }
+        }
+        return Bitmap.createBitmap(output, width, height, Bitmap.Config.ARGB_8888)
+    }
+
+    /** Локальный контраст: яркость минус среднее по квадрату 9x9. */
+    private fun midBand(luma: FloatArray, w: Int, h: Int): FloatArray {
+        val rows = FloatArray(w * h)
+        Parallel.forRange(h) { from, until ->
+            for (y in from until until) for (x in 0 until w) {
+                var sum = 0f
+                for (i in -4..4) sum += luma[y * w + (x + i).coerceIn(0, w - 1)]
+                rows[y * w + x] = sum / 9f
+            }
+        }
+        val out = FloatArray(w * h)
+        Parallel.forRange(h) { from, until ->
+            for (y in from until until) for (x in 0 until w) {
+                var sum = 0f
+                for (i in -4..4) sum += rows[(y + i).coerceIn(0, h - 1) * w + x]
+                out[y * w + x] = luma[y * w + x] - sum / 9f
+            }
+        }
+        return out
+    }
+
     /** Нерезкая маска по яркости с порогом, чтобы не усиливать слабый шум. */
     fun apply(source: Bitmap, amount: Float): Bitmap {
         if (amount <= 0f) return source
@@ -38,6 +110,7 @@ object Sharpen {
                 luma[i] = 0.299f * ((p shr 16) and 255) + 0.587f * ((p shr 8) and 255) + 0.114f * (p and 255)
             }
         }
+        val clarity = midBand(luma, w, h)
         Parallel.forRange(h) { from, until ->
             for (y in from until until) {
                 if (y == 0 || y == h - 1) continue
@@ -46,8 +119,8 @@ object Sharpen {
                     val blur = (4f * luma[i] + 2f * (luma[i - 1] + luma[i + 1] + luma[i - w] + luma[i + w]) +
                         luma[i - w - 1] + luma[i - w + 1] + luma[i + w - 1] + luma[i + w + 1]) / 16f
                     val detail = luma[i] - blur
-                    if (abs(detail) < 1.5f) continue
-                    val add = (amount * 1.6f * detail).coerceIn(-28f, 28f).toInt()
+                    val fine = if (abs(detail) < 1.5f) 0f else (amount * 1.6f * detail).coerceIn(-28f, 28f)
+                    val add = (fine + (amount * 0.35f * clarity[i]).coerceIn(-12f, 12f)).toInt()
                     val p = pixels[i]
                     pixels[i] = (0xFF shl 24) or
                         ((((p shr 16) and 255) + add).coerceIn(0, 255) shl 16) or

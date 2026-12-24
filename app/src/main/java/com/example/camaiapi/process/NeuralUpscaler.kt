@@ -42,7 +42,7 @@ object NeuralUpscaler {
         try {
             val options = Interpreter.Options()
             if (backend == Backend.CPU) {
-                options.setNumThreads(Runtime.getRuntime().availableProcessors().coerceAtMost(5))
+                options.setNumThreads((Runtime.getRuntime().availableProcessors() - 1).coerceIn(1, 7))
             } else {
                 val qnn = QnnDelegate.Options()
                 qnn.setBackendType(
@@ -62,7 +62,9 @@ object NeuralUpscaler {
             }
             val interpreter = Interpreter(model, options)
             net = interpreter
-            return process(interpreter, source, factor, amount, onProgress)
+            // GPU один на всё: без пауз между кусками интерфейс телефона замирает
+            val pause = if (backend == Backend.GPU) 120L else 0L
+            return process(interpreter, source, factor, amount, pause, onProgress)
         } finally {
             net?.close()
             delegate?.close()
@@ -82,12 +84,14 @@ object NeuralUpscaler {
             for (dy in -1..1) for (dx in -1..1) {
                 sum += y[(cy + dy).coerceIn(0, h - 1) * w + (cx + dx).coerceIn(0, w - 1)]
             }
-            (y[it] - sum / 9f).coerceIn(-18f, 18f) // крупные контуры ИИ рисует сам
+            val d = y[it] - sum / 9f
+            // всё слабее 4 уровней — это шум, его назад не возвращаем; крупные контуры ИИ рисует сам
+            (d - d.coerceIn(-4f, 4f)).coerceIn(-14f, 14f)
         }
     }
 
     private fun process(
-        net: Interpreter, source: Bitmap, factor: Int, amount: Float, onProgress: (Float) -> Unit
+        net: Interpreter, source: Bitmap, factor: Int, amount: Float, pause: Long, onProgress: (Float) -> Unit
     ): Bitmap {
         val shape = net.getInputTensor(0).shape()
         val nchw = shape[1] == 3
@@ -128,6 +132,7 @@ object NeuralUpscaler {
             inBuffer.asFloatBuffer().put(inArray)
             outBuffer.rewind()
             net.run(inBuffer, outBuffer)
+            if (pause > 0) Thread.sleep(pause)
             outBuffer.rewind()
             outBuffer.asFloatBuffer().get(outArray)
 
