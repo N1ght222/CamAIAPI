@@ -13,6 +13,7 @@ import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.ColorSpaceTransform
 import android.hardware.camera2.params.LensShadingMap
+import android.hardware.camera2.params.MeteringRectangle
 import android.media.Image
 import android.media.ImageReader
 import android.os.Handler
@@ -339,11 +340,64 @@ class RawBurstCaptureManager(context: Context) {
         return clampExposure(500_000L) to iso
     }
 
+    private var focusRegion: MeteringRectangle? = null
+    private var focusMode = CaptureRequest.CONTROL_AF_MODE_AUTO
+
+    /** Фокус и экспозиция по точке. [nx], [ny] — доли кадра видоискателя (портрет). */
+    fun focusAt(nx: Float, ny: Float, macro: Boolean) {
+        val chars = characteristicsStatic ?: return
+        val device = cameraDevice ?: return
+        val session = captureSession ?: return
+        val area = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+        // экран повёрнут относительно сенсора
+        val turned = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) == 270
+        val u = if (turned) 1f - ny else ny
+        val v = if (turned) nx else 1f - nx
+        val cropW = area.width() / previewZoom
+        val cropH = area.height() / previewZoom
+        val size = (cropW / 8).toInt().coerceAtLeast(16)
+        val x = ((area.width() - cropW) / 2 + u * cropW).toInt() - size / 2
+        val y = ((area.height() - cropH) / 2 + v * cropH).toInt() - size / 2
+        focusRegion = MeteringRectangle(
+            x.coerceIn(0, area.width() - size), y.coerceIn(0, area.height() - size),
+            size, size, MeteringRectangle.METERING_WEIGHT_MAX - 1
+        )
+        val modes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+        focusMode = if (macro && modes?.contains(CaptureRequest.CONTROL_AF_MODE_MACRO) == true) {
+            CaptureRequest.CONTROL_AF_MODE_MACRO
+        } else {
+            CaptureRequest.CONTROL_AF_MODE_AUTO
+        }
+        try {
+            startPreview()
+            val trigger = previewBuilder(device) ?: return
+            trigger.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+            session.capture(trigger.build(), previewCallback, bgHandler)
+        } catch (e: Exception) {
+            Log.w("RawBurstCapture", "фокус по точке не удался: $e")
+        }
+    }
+
+    fun clearFocus() {
+        if (focusRegion == null) return
+        focusRegion = null
+        try {
+            startPreview()
+        } catch (e: Exception) {
+            Log.w("RawBurstCapture", "не удалось вернуть автофокус: $e")
+        }
+    }
+
     private fun startPreview() {
         val device = cameraDevice ?: return
         val session = captureSession ?: return
-        val surface = previewSurface ?: return
-        val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+        val builder = previewBuilder(device) ?: return
+        session.setRepeatingRequest(builder.build(), previewCallback, bgHandler)
+    }
+
+    private fun previewBuilder(device: CameraDevice): CaptureRequest.Builder? {
+        val surface = previewSurface ?: return null
+        return device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
             addTarget(surface)
             if (moonPreview && manualSensorSupported) {
                 // луна яркая: короткая выдержка, иначе на экране белое пятно
@@ -356,7 +410,14 @@ class RawBurstCaptureManager(context: Context) {
                 set(CaptureRequest.LENS_FOCUS_DISTANCE, 0f)
             } else {
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                val region = focusRegion
+                if (region == null) {
+                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                } else {
+                    set(CaptureRequest.CONTROL_AF_MODE, focusMode)
+                    set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
+                    set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
+                }
             }
             characteristicsStatic?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.let { a ->
                 val w = (a.width() / previewZoom).toInt()
@@ -365,8 +426,7 @@ class RawBurstCaptureManager(context: Context) {
                 val top = (a.height() - h) / 2
                 set(CaptureRequest.SCALER_CROP_REGION, Rect(left, top, left + w, top + h))
             }
-        }.build()
-        session.setRepeatingRequest(request, previewCallback, bgHandler)
+        }
     }
 
     /**
@@ -414,7 +474,9 @@ class RawBurstCaptureManager(context: Context) {
                     set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                     set(CaptureRequest.LENS_FOCUS_DISTANCE, 0f)
                 } else {
-                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                    // после тапа объектив остаётся там, где сфокусировался
+                    val mode = if (focusRegion != null) focusMode else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                    set(CaptureRequest.CONTROL_AF_MODE, mode)
                 }
                 if (lensShadingMapSupported) {
                     // Карта виньетирования: нужна и нашему проявщику, и DngCreator (GainMap в DNG).
