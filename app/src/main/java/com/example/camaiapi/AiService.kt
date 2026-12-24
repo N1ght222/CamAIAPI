@@ -135,14 +135,14 @@ class AiService : Service() {
                     run(NeuralUpscaler.Backend.NPU)
                 }
             }
-            report(0.97f, "резкость")
-            result = Sharpen.apply(result, quality.output)
             firstTile = 0L
             val minSide = job.getIntExtra("minSide", 0)
             val side = max(result.width, result.height)
             if (side < minSide) {
-                result = Bitmap.createScaledBitmap(result, result.width * minSide / side, result.height * minSide / side, true)
+                result = Sharpen.resize(result, result.width * minSide / side, result.height * minSide / side)
             }
+            report(0.97f, "резкость")
+            result = Sharpen.apply(result, quality.output)
             report(0.98f, "сохраняю")
             Luts.load(File(filesDir, "luts"), job.getStringExtra("lut") ?: "")?.let { result = Luts.apply(result, it) }
             val saved = GallerySaver.saveJpeg(this, result, "${job.getStringExtra("name")}_AI", job.getIntExtra("exif", 1))

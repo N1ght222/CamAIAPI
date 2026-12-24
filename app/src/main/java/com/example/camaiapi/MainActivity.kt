@@ -41,6 +41,7 @@ import com.example.camaiapi.ui.LutStrip
 import com.example.camaiapi.ui.LutPreview
 import com.example.camaiapi.ui.ShutterRing
 import com.example.camaiapi.process.Quality
+import com.example.camaiapi.process.Sharpen
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.IntentFilter
@@ -619,6 +620,7 @@ class MainActivity : AppCompatActivity() {
         debugText.text = buildString {
             append("Камера: $cameraId\n")
             append("RAW: ${rawSize?.width}x${rawSize?.height}\n")
+            append("RAW полного разрешения: ${captureManager.fullResolutionRaw()}\n")
             append("Превью-буфер: ${previewSize?.width}x${previewSize?.height}\n")
             append("Видоискатель: ${previewView.width}x${previewView.height}\n")
             append("sensorOrientation=$sensorRotationDeg, телефон=$deviceOrientation°, EXIF=${jpegOrientation()}°")
@@ -868,7 +870,7 @@ class MainActivity : AppCompatActivity() {
                 var out = native
                 val side = max(out.width, out.height)
                 if (shotZoom > 1.001f && side < 2048) {
-                    out = Bitmap.createScaledBitmap(out, out.width * 2048 / side, out.height * 2048 / side, true)
+                    out = Sharpen.resize(out, out.width * 2048 / side, out.height * 2048 / side)
                 }
                 Luts.load(lutDir, shot.lut)?.let { out = Luts.apply(out, it) }
                 out
