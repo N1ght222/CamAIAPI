@@ -19,13 +19,17 @@ import java.util.concurrent.TimeUnit
  * Камера → шумодав по времени → подсветка теней + LUT → экран и видеокодер. Всё на GPU.
  * [onReady] получает Surface, в который должна писать камера.
  */
-class VideoRenderer(private val screen: Surface, private val onReady: (Surface) -> Unit) {
-    private val width = 1080
-    private val height = 1920
+class VideoRenderer(
+    private val screen: Surface,
+    private val width: Int,
+    private val height: Int,
+    private val onReady: (Surface) -> Unit
+) {
     private val thread = HandlerThread("video-gl").apply { start() }
     private val handler = Handler(thread.looper)
 
     @Volatile var light = true
+    @Volatile var denoise = true
 
     private val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
     private var config: EGLConfig? = null
@@ -88,7 +92,7 @@ class VideoRenderer(private val screen: Surface, private val onReady: (Surface) 
         GLES30.glGenFramebuffers(2, buffers, 0)
         for (i in 0..1) {
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, frames[i])
-            GLES30.glTexStorage2D(GLES30.GL_TEXTURE_2D, 11, GLES30.GL_RGBA8, width, height)
+            GLES30.glTexStorage2D(GLES30.GL_TEXTURE_2D, 32 - Integer.numberOfLeadingZeros(maxOf(width, height)), GLES30.GL_RGBA8, width, height)
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR)
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
@@ -99,7 +103,7 @@ class VideoRenderer(private val screen: Surface, private val onReady: (Surface) 
         lookProgram = program(LOOK)
 
         val texture = SurfaceTexture(cameraTexture)
-        texture.setDefaultBufferSize(1920, 1080)
+        texture.setDefaultBufferSize(height, width) // камера отдаёт кадр боком
         texture.setOnFrameAvailableListener({ draw() }, handler)
         surfaceTexture = texture
         cameraSurface = Surface(texture)
@@ -140,7 +144,8 @@ class VideoRenderer(private val screen: Surface, private val onReady: (Surface) 
         bind(0, GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTexture, denoiseProgram, "uCamera")
         bind(1, GLES30.GL_TEXTURE_2D, frames[1 - current], denoiseProgram, "uPrevious")
         GLES30.glUniformMatrix4fv(uniform(denoiseProgram, "uMatrix"), 1, false, matrix, 0)
-        GLES30.glUniform1f(uniform(denoiseProgram, "uStrength"), if (light) 0.82f else 0.5f)
+        GLES30.glUniform1f(uniform(denoiseProgram, "uStrength"), if (!denoise) 0f else if (light) 0.6f else 0.4f)
+        GLES30.glUniform2f(uniform(denoiseProgram, "uTexel"), 1f / width, 1f / height)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
@@ -171,6 +176,8 @@ class VideoRenderer(private val screen: Surface, private val onReady: (Surface) 
         bind(2, GLES30.GL_TEXTURE_3D, lutTexture, lookProgram, "uLut")
         GLES30.glUniform1f(uniform(lookProgram, "uLight"), if (light) 1f else 0f)
         GLES30.glUniform1f(uniform(lookProgram, "uLutSize"), lutSize.toFloat())
+        // уровень пирамиды, где остаётся ~17 пикселей по ширине: это локальная яркость
+        GLES30.glUniform1f(uniform(lookProgram, "uLod"), (kotlin.math.ln(width / 17.0) / kotlin.math.ln(2.0)).toFloat())
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
     }
 
@@ -242,7 +249,7 @@ void main() {
     gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
 }"""
 
-        // Шумодав по времени: неподвижное накапливаем, движущееся берём из свежего кадра.
+        // Шумодав по времени. Прошлый кадр зажимаем в диапазон соседей нового: так не остаётся шлейфов.
         const val DENOISE = """#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
 precision highp float;
@@ -250,21 +257,25 @@ uniform samplerExternalOES uCamera;
 uniform sampler2D uPrevious;
 uniform mat4 uMatrix;
 uniform float uStrength;
+uniform vec2 uTexel;
 in vec2 vUv;
 out vec4 color;
 vec3 camera(vec2 uv) { return texture(uCamera, (uMatrix * vec4(uv, 0.0, 1.0)).xy).rgb; }
 void main() {
     vec3 now = camera(vUv);
-    vec3 sumNow = now;
-    vec3 sumOld = texture(uPrevious, vUv).rgb;
-    vec3 old = sumOld;
+    vec3 low = now;
+    vec3 high = now;
+    vec3 mean = now;
     for (int i = 0; i < 4; i++) {
-        vec2 o = vec2(i < 2 ? (i == 0 ? 3.0 : -3.0) : 0.0, i >= 2 ? (i == 2 ? 3.0 : -3.0) : 0.0) / vec2(1080.0, 1920.0);
-        sumNow += camera(vUv + o);
-        sumOld += texture(uPrevious, vUv + o).rgb;
+        vec2 o = vec2(i < 2 ? (i == 0 ? 1.5 : -1.5) : 0.0, i >= 2 ? (i == 2 ? 1.5 : -1.5) : 0.0) * uTexel;
+        vec3 s = camera(vUv + o);
+        low = min(low, s);
+        high = max(high, s);
+        mean += s;
     }
-    float motion = length(sumNow - sumOld) / 5.0;
-    float keep = uStrength * (1.0 - smoothstep(0.03, 0.12, motion));
+    vec3 old = clamp(texture(uPrevious, vUv).rgb, low, high);
+    float motion = length(mean / 5.0 - texture(uPrevious, vUv).rgb);
+    float keep = uStrength * (1.0 - smoothstep(0.02, 0.09, motion));
     color = vec4(mix(now, old, keep), 1.0);
 }"""
 
@@ -276,6 +287,7 @@ uniform sampler2D uFrame;
 uniform sampler3D uLut;
 uniform float uLight;
 uniform float uLutSize;
+uniform float uLod;
 in vec2 vUv;
 out vec4 color;
 const vec3 W = vec3(0.2126, 0.7152, 0.0722);
@@ -283,8 +295,8 @@ void main() {
     vec3 c = texture(uFrame, vUv).rgb;
     float local = 0.0;
     for (int i = 0; i < 4; i++) {
-        vec2 o = vec2((i & 1) == 0 ? -32.0 : 32.0, i < 2 ? -32.0 : 32.0) / vec2(1080.0, 1920.0);
-        local += dot(textureLod(uFrame, vUv + o, 6.0).rgb, W) * 0.25;
+        vec2 o = vec2((i & 1) == 0 ? -0.03 : 0.03, i < 2 ? -0.017 : 0.017);
+        local += dot(textureLod(uFrame, vUv + o, uLod).rgb, W) * 0.25;
     }
     float gain = mix(1.0, clamp(pow(0.38 / (local + 0.015), 0.75), 1.0, 6.0), uLight);
     vec3 sharp = c * gain / (1.0 + c * (gain - 1.0));

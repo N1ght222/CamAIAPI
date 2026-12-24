@@ -3,7 +3,6 @@ package com.example.camaiapi.video
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -14,6 +13,15 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.media.MediaCodecList
+import android.graphics.Bitmap
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Shader
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import com.example.camaiapi.ui.BottomSheet
+import com.example.camaiapi.ui.LutStrip
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
@@ -24,7 +32,6 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.provider.MediaStore
-import android.provider.OpenableColumns
 import android.util.Range
 import android.view.Gravity
 import android.view.OrientationEventListener
@@ -64,6 +71,18 @@ class VideoActivity : Activity(), SurfaceHolder.Callback {
 
     private var light = true
     private var lutName = "Без LUT"
+    private var strip: LutStrip? = null
+    private lateinit var root: FrameLayout
+
+    // настройки записи
+    private var shortSide = 1080
+    private var fps = 30
+    private var hevc = true
+    private var quality = 1
+    private var stabilize = true
+    private var denoise = true
+    private var longExposure = false
+    private val longSide get() = shortSide * 16 / 9
 
     private val lutDir by lazy { File(filesDir, "luts").apply { mkdirs() } }
 
@@ -82,7 +101,8 @@ class VideoActivity : Activity(), SurfaceHolder.Callback {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        loadSettings()
         view = SurfaceView(this)
         view.holder.setFixedSize(1080, 1920)
         view.holder.addCallback(this)
@@ -100,7 +120,7 @@ class VideoActivity : Activity(), SurfaceHolder.Callback {
         addChip(lightChip)
         lutChip = chip(lutName) { pickLut() }
         addChip(lutChip)
-        addChip(chip("+LUT") { importLut() })
+        addChip(chip("⚙ Настройки") { showSettings() })
         root.addView(chips, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply { bottomMargin = dp(120) })
 
         recordButton = View(this).apply { setOnClickListener { if (recorder == null) startRecording() else stopRecording() } }
@@ -110,6 +130,18 @@ class VideoActivity : Activity(), SurfaceHolder.Callback {
         timeText = TextView(this).apply { setTextColor(Color.WHITE); textSize = 16f; setShadowLayer(4f, 0f, 0f, Color.BLACK) }
         root.addView(timeText, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(48) })
         setContentView(root)
+
+        // кнопки поднимаем над системной панелью навигации
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            fun lift(v: View, base: Int) {
+                v.layoutParams = (v.layoutParams as FrameLayout.LayoutParams).apply { bottomMargin = dp(base) + bars.bottom }
+            }
+            lift(chips, 120)
+            lift(recordButton, 32)
+            timeText.layoutParams = (timeText.layoutParams as FrameLayout.LayoutParams).apply { topMargin = dp(16) + bars.top }
+            insets
+        }
 
         orientation = object : OrientationEventListener(this) {
             override fun onOrientationChanged(value: Int) {
@@ -149,8 +181,9 @@ class VideoActivity : Activity(), SurfaceHolder.Callback {
 
     private fun start() {
         if (!resumed || !surfaceReady || renderer != null) return
-        renderer = VideoRenderer(view.holder.surface) { target -> main.post { openCamera(target) } }.also {
+        renderer = VideoRenderer(view.holder.surface, shortSide, longSide) { target -> main.post { openCamera(target) } }.also {
             it.light = light
+            it.denoise = denoise
             it.setLut(loadLut(lutName))
         }
     }
@@ -170,8 +203,9 @@ class VideoActivity : Activity(), SurfaceHolder.Callback {
             manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
         } ?: return
         val ranges = manager.getCameraCharacteristics(id).get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-        // низкая нижняя граница fps позволяет камере в темноте удлинить выдержку
-        val fps: Range<Int>? = ranges?.filter { it.upper == 30 }?.minByOrNull { it.lower }
+        // постоянные fps — чёткое движение; низкая нижняя граница — светлее, но со смазом
+        val matching = ranges?.filter { it.upper == fps }
+        val range: Range<Int>? = if (longExposure) matching?.minByOrNull { it.lower } else matching?.maxByOrNull { it.lower }
         try {
             manager.openCamera(id, object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
@@ -185,8 +219,12 @@ class VideoActivity : Activity(), SurfaceHolder.Callback {
                             try {
                                 val request = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
                                 request.addTarget(target)
-                                if (fps != null) request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fps)
-                                request.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)
+                                if (range != null) request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
+                                request.set(
+                                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                                    if (stabilize) CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                                    else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                                )
                                 s.setRepeatingRequest(request.build(), null, main)
                             } catch (e: Exception) {
                                 toast("Ошибка камеры: ${e.message}")
@@ -242,10 +280,10 @@ class VideoActivity : Activity(), SurfaceHolder.Callback {
             if (audio) r.setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
             r.setVideoSource(MediaRecorder.VideoSource.SURFACE)
             r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            r.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
-            r.setVideoSize(1080, 1920)
-            r.setVideoFrameRate(30)
-            r.setVideoEncodingBitRate(20_000_000)
+            r.setVideoEncoder(if (hevc) MediaRecorder.VideoEncoder.HEVC else MediaRecorder.VideoEncoder.H264)
+            r.setVideoSize(shortSide, longSide)
+            r.setVideoFrameRate(fps)
+            r.setVideoEncodingBitRate(bitrate())
             if (audio) {
                 r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
                 r.setAudioEncodingBitRate(192_000)
@@ -299,13 +337,107 @@ class VideoActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    /** Картинка-образец (небо, кожа, зелень, серый), на которой видно, что делает LUT. */
+    private fun sample(): Bitmap {
+        val image = Bitmap.createBitmap(90, 120, Bitmap.Config.ARGB_8888)
+        val colors = intArrayOf(0xFF5B9BE0.toInt(), 0xFFE7B08D.toInt(), 0xFF4E8A3A.toInt(), 0xFF808080.toInt(), 0xFF101010.toInt())
+        val paint = Paint().apply { shader = LinearGradient(0f, 0f, 30f, 120f, colors, null, Shader.TileMode.CLAMP) }
+        android.graphics.Canvas(image).drawPaint(paint)
+        return image
+    }
+
     private fun pickLut() {
-        val names = Luts.builtIn.map { it.first } + (lutDir.list()?.map { it.removeSuffix(".cube") } ?: emptyList())
-        AlertDialog.Builder(this).setTitle("LUT").setItems(names.toTypedArray()) { _, i ->
-            lutName = names[i]
-            lutChip.text = lutName
-            renderer?.setLut(loadLut(lutName))
-        }.show()
+        strip?.let {
+            root.removeView(it)
+            strip = null
+            return
+        }
+        val created = LutStrip(this)
+        strip = created
+        root.addView(created, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply { topMargin = dp(72) })
+        created.show(sample(), lutDir, lutName, { name ->
+            lutName = name
+            lutChip.text = name
+            renderer?.setLut(loadLut(name))
+        }, { importLut() })
+    }
+
+    private fun loadSettings() {
+        val p = getPreferences(MODE_PRIVATE)
+        shortSide = p.getInt("size", 1080)
+        fps = p.getInt("fps", 30)
+        hevc = p.getBoolean("hevc", true)
+        quality = p.getInt("quality", 1)
+        stabilize = p.getBoolean("stabilize", true)
+        denoise = p.getBoolean("denoise", true)
+        longExposure = p.getBoolean("long", false)
+    }
+
+    private fun bitrate(): Int {
+        val base = when (shortSide) { 720 -> 8_000_000; 2160 -> 45_000_000; else -> 16_000_000 }
+        val speed = if (fps >= 60) 1.5f else 1f
+        return (base * speed * floatArrayOf(0.7f, 1f, 1.8f)[quality]).toInt()
+    }
+
+    /** Разрешения и fps, которые реально умеют камера и кодер этого телефона. */
+    private fun supported(): Pair<List<Int>, List<Int>> {
+        val manager = getSystemService(CAMERA_SERVICE) as CameraManager
+        val id = manager.cameraIdList.firstOrNull {
+            manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+        } ?: return listOf(1080) to listOf(30)
+        val chars = manager.getCameraCharacteristics(id)
+        val outputs = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            ?.getOutputSizes(android.graphics.SurfaceTexture::class.java)
+        val encoders = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { it.isEncoder }
+        val mime = if (hevc) "video/hevc" else "video/avc"
+        val sizes = listOf(720, 1080, 2160).filter { side ->
+            val long = side * 16 / 9
+            outputs?.any { it.width == long && it.height == side } == true && encoders.any { codec ->
+                mime in codec.supportedTypes &&
+                    codec.getCapabilitiesForType(mime).videoCapabilities?.isSizeSupported(side, long) == true
+            }
+        }
+        val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+        val rates = listOf(24, 30, 60).filter { rate -> ranges?.any { it.upper == rate } == true }
+        return sizes.ifEmpty { listOf(1080) } to rates.ifEmpty { listOf(30) }
+    }
+
+    private fun showSettings() {
+        if (recorder != null) {
+            toast("Сначала останови запись")
+            return
+        }
+        val (sizes, rates) = supported()
+        val sheet = BottomSheet(this, "Настройки видео")
+        fun BottomSheet.build() {
+            fun changed() {
+                getPreferences(MODE_PRIVATE).edit()
+                    .putInt("size", shortSide).putInt("fps", fps).putBoolean("hevc", hevc).putInt("quality", quality)
+                    .putBoolean("stabilize", stabilize).putBoolean("denoise", denoise).putBoolean("long", longExposure)
+                    .apply()
+                // камеру и OpenGL перезапускаем с новыми параметрами
+                stop()
+                start()
+                clear()
+                build()
+            }
+            val switch = listOf("Выкл", "Вкл")
+            section("Разрешение")
+            segmented(sizes.map { if (it == 2160) "4K" else "${it}p" }, sizes.indexOf(shortSide)) { shortSide = sizes[it]; changed() }
+            section("Кадров в секунду")
+            segmented(rates.map { "$it" }, rates.indexOf(fps)) { fps = rates[it]; changed() }
+            section("Кодек")
+            segmented(listOf("H.264", "H.265"), if (hevc) 1 else 0) { hevc = it == 1; changed() }
+            section("Качество (битрейт)")
+            segmented(listOf("Экономное", "Высокое", "Максимум"), quality) { quality = it; changed() }
+            section("Стабилизация")
+            segmented(switch, if (stabilize) 1 else 0) { stabilize = it == 1; changed() }
+            section("Шумодав по времени")
+            segmented(switch, if (denoise) 1 else 0) { denoise = it == 1; changed() }
+            section("Длинная выдержка в темноте (светлее, но смаз)")
+            segmented(switch, if (longExposure) 1 else 0) { longExposure = it == 1; changed() }
+        }
+        sheet.show { build() }
     }
 
     private fun importLut() {
