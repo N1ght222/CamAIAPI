@@ -59,6 +59,13 @@ object Moon {
         val best = score.indices.maxByOrNull { score[it] } ?: 0
         val center = blobs[best]
         if (center.peak < 0.05f) return null
+        // светлый фон (день, лампа во весь кадр) — это не ночная луна: пусть идёт обычная обработка
+        val sky = FloatArray((readers[best].qw / 8) * (readers[best].qh / 8)) {
+            val across = readers[best].qw / 8
+            readers[best].read(1, it % across * 8, it / across * 8)
+        }
+        sky.sort()
+        if (sky[sky.size / 2] > 0.25f * center.peak) return null
 
         val fullW = frames[best].width
         val fullH = frames[best].height
