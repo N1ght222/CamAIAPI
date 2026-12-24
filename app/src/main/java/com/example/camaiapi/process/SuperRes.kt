@@ -9,7 +9,7 @@ import kotlin.math.exp
  */
 internal class SuperRes(private val x0: Int, private val y0: Int, private val w: Int, private val h: Int) {
     private val acc = FloatArray(w * h * 6) // суммы R, G, B и их веса
-    private val kernel = FloatArray(256) { exp(-(it / 32f) / 0.72f) } // гаусс, σ = 0.6 px
+    private val kernel = FloatArray(256) { exp(-(it / 32f) / 0.5f) } // гаусс, σ = 0.5 px
 
     /** [motion]: на квадрат 2x2 — сдвиг dx, dy (в квадратах) и вес; null — опорный кадр. */
     fun add(r: RawReader, motion: FloatArray?, shiftX: Float = 0f, shiftY: Float = 0f) {

@@ -27,6 +27,8 @@ object SimpleDebayer {
         val minGain: Float = 1f,
         /** Область кадра при зуме (u0, v0, ширина, высота в долях) — для карты виньетирования. */
         val crop: FloatArray? = null,
+        /** Сила шумодава. Перед ИИ ослабляем: он чистит шум сам, а стёртые детали уже не вернуть. */
+        val denoiseStrength: Float = 1f,
         /** Ход проявки от 0 до 1. */
         val progress: (Float) -> Unit = {}
     )
@@ -174,10 +176,10 @@ object SimpleDebayer {
         var sigmaLut: FloatArray? = null
         if (opt.denoise) {
             val sigma = Denoise.estimateSigma(yp, w, h)
-            yd = Denoise.lumaBilateral(yp, w, h, sigma, if (opt.night) 3 else 2, if (opt.night) 1.7f else 1.4f)
+            yd = Denoise.lumaBilateral(yp, w, h, sigma, if (opt.night) 3 else 2, (if (opt.night) 1.7f else 1.4f) * opt.denoiseStrength)
             opt.progress(0.55f)
             val bilateral = yd
-            val strength = if (opt.night) 2.2f else 1.8f
+            val strength = (if (opt.night) 2.2f else 1.8f) * opt.denoiseStrength
             val thr = FloatArray(n) { max(Denoise.sigmaAt(sigma, bilateral[it]) * strength, 0.001f) }
             yd = Denoise.multiScale(bilateral, w, h, thr, 4)
             opt.progress(0.65f)

@@ -8,13 +8,10 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
-import android.hardware.camera2.DngCreator
-import android.util.Size
 import com.example.camaiapi.capture.RawBurstCaptureManager.RawFrame
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
-import java.nio.ByteBuffer
 
 /** Сохраняет Bitmap как JPEG в Pictures/CamAIAPI. Вызывать НЕ на главном потоке. */
 object GallerySaver {
@@ -90,35 +87,11 @@ object GallerySaver {
         return context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
     }
 
-    /**
-     * Сохраняет RAW-кадр как .dng (Pictures/CamAIAPI) через системный DngCreator.
-     * Возвращает null, если нет характеристик камеры/метаданных кадра или запись не удалась.
-     */
-    fun saveDng(context: Context, frame: RawFrame, displayName: String, exifOrientation: Int): Uri? {
-        val chars = frame.characteristics ?: return null
-        val result = frame.captureResult ?: return null
-        if (frame.pixelStride != 2) return null
-        val rowBytes = frame.width * 2
-        // DngCreator ждёт плотные строки без паддинга (stride == width * 2).
-        val tight: ByteArray = if (frame.rowStride == rowBytes) {
-            frame.data
-        } else {
-            ByteArray(rowBytes * frame.height).also { dst ->
-                for (y in 0 until frame.height) {
-                    System.arraycopy(frame.data, y * frame.rowStride, dst, y * rowBytes, rowBytes)
-                }
-            }
+    /** Сохраняет RAW-кадр как .dng: кадрирует под зум [zoom] и поворачивает пиксели на [rotation] градусов. */
+    fun saveDng(context: Context, frame: RawFrame, displayName: String, rotation: Int, zoom: Float): Uri? =
+        saveStream(context, displayName, "image/x-adobe-dng", "dng") { out ->
+            DngWriter.write(out, frame, zoom, rotation)
         }
-        return saveStream(context, displayName, "image/x-adobe-dng", "dng") { out ->
-            val dng = DngCreator(chars, result)
-            try {
-                dng.setOrientation(exifOrientation)
-                dng.writeByteBuffer(out, Size(frame.width, frame.height), ByteBuffer.wrap(tight), 0L)
-            } finally {
-                dng.close()
-            }
-        }
-    }
 
     /** Общая запись произвольного файла в Pictures/CamAIAPI (MediaStore на API 29+, прямая запись ниже). */
     private fun saveStream(
