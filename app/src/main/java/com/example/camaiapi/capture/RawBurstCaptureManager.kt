@@ -327,6 +327,16 @@ class RawBurstCaptureManager(context: Context) {
         }
     }
 
+    /** Отдаёт ли камера сторонним приложениям RAW всего сенсора (например 50 Мп вместо 12). */
+    fun fullResolutionRaw(): String {
+        if (android.os.Build.VERSION.SDK_INT < 31) return "нет"
+        val size = characteristicsStatic
+            ?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
+            ?.getOutputSizes(ImageFormat.RAW_SENSOR)
+            ?.maxByOrNull { it.width.toLong() * it.height }
+        return if (size == null) "не отдаётся" else "${size.width}x${size.height}"
+    }
+
     /** Выдержка не длиннее 1/30 с (дрожание рук) и в пределах сенсора. */
     fun clampExposure(ns: Long): Long {
         val range = exposureRangeNs ?: return ns
