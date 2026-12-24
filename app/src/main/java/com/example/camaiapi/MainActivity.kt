@@ -14,6 +14,9 @@ import android.os.Bundle
 import android.util.Size
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
+import android.view.GestureDetector
+import android.view.ViewGroup
+import android.graphics.drawable.GradientDrawable
 import android.view.OrientationEventListener
 import android.view.Surface
 import android.view.TextureView
@@ -35,6 +38,7 @@ import com.example.camaiapi.process.Moon
 import com.example.camaiapi.process.NeuralUpscaler
 import com.example.camaiapi.ui.ProgressThumbView
 import com.example.camaiapi.ui.ZoomControlView
+import com.example.camaiapi.video.VideoActivity
 import com.example.camaiapi.process.Parallel
 import com.example.camaiapi.process.SimpleDebayer
 import com.example.camaiapi.ui.AutoFitTextureView
@@ -58,19 +62,21 @@ class MainActivity : AppCompatActivity() {
         JPG_ONLY("JPG", true, false)
     }
 
-    private enum class Mode(val label: String) { PHOTO("фото"), NIGHT("ночь"), MOON("луна") }
+    private enum class Mode(val label: String) { PHOTO("фото"), NIGHT("ночь"), MACRO("макро"), MOON("луна") }
 
     /** Настройки снимка, зафиксированные в момент нажатия на затвор. */
     private class Shot(
         val mode: Mode, val jpegDeg: Int, val format: SaveFormat,
-        val zoom: Float, val ai: Boolean, val thumb: Bitmap?
+        val zoom: Float, val ai: NeuralUpscaler.Backend?, val thumb: Bitmap?
     )
 
     private var saveFormat = SaveFormat.RAW_JPG
     private lateinit var formatButton: TextView
     private lateinit var aiButton: TextView
     private lateinit var zoomControl: ZoomControlView
-    private var aiEnabled = true
+    private var aiBackend: NeuralUpscaler.Backend? = NeuralUpscaler.Backend.NPU
+    private lateinit var modeMacro: TextView
+    private var focusRing: View? = null
     private var zoom = 1f
     private var viewScale = 1f
     private var mode = Mode.PHOTO
@@ -166,12 +172,20 @@ class MainActivity : AppCompatActivity() {
         modeNight.setOnClickListener { setMode(Mode.NIGHT) }
         modeMoon.setOnClickListener { setMode(Mode.MOON) }
         aiButton = findViewById(R.id.aiButton)
-        aiEnabled = getPreferences(MODE_PRIVATE).getBoolean("ai", true)
+        modeMacro = findViewById(R.id.modeMacro)
+        modeMacro.setOnClickListener { setMode(Mode.MACRO) }
+        findViewById<TextView>(R.id.modeVideo).setOnClickListener {
+            startActivity(Intent(this, VideoActivity::class.java))
+        }
+        // по кругу: Hexagon → GPU → CPU → выключено
+        val choices = listOf(NeuralUpscaler.Backend.NPU, NeuralUpscaler.Backend.GPU, NeuralUpscaler.Backend.CPU, null)
+        val savedAi = getPreferences(MODE_PRIVATE).getString("aiBackend", "NPU")
+        aiBackend = NeuralUpscaler.Backend.values().firstOrNull { it.name == savedAi }
         showAiState()
         aiButton.setOnClickListener {
-            aiEnabled = !aiEnabled
+            aiBackend = choices[(choices.indexOf(aiBackend) + 1) % choices.size]
             showAiState()
-            getPreferences(MODE_PRIVATE).edit().putBoolean("ai", aiEnabled).apply()
+            getPreferences(MODE_PRIVATE).edit().putString("aiBackend", aiBackend?.name ?: "OFF").apply()
         }
         formatButton = findViewById(R.id.formatButton)
         val stored = getPreferences(MODE_PRIVATE).getString("format", null)
@@ -261,10 +275,52 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
         })
-        previewView.setOnTouchListener { _, e -> pinch.onTouchEvent(e); true }
+        val taps = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean = true
+            override fun onSingleTapUp(e: MotionEvent): Boolean {
+                tapFocus(e.x, e.y)
+                return true
+            }
+        })
+        previewView.setOnTouchListener { _, e ->
+            pinch.onTouchEvent(e)
+            if (!pinch.isInProgress) taps.onTouchEvent(e)
+            true
+        }
+    }
+
+    private fun tapFocus(x: Float, y: Float) {
+        if (!cameraReady || mode == Mode.MOON) return
+        val nx = 0.5f + (x / previewView.width - 0.5f) / viewScale
+        val ny = 0.5f + (y / previewView.height - 0.5f) / viewScale
+        captureManager.focusAt(nx, ny, mode == Mode.MACRO)
+        showFocusRing(x, y)
+    }
+
+    private fun showFocusRing(x: Float, y: Float) {
+        val parent = previewView.parent as ViewGroup
+        val size = dp(64)
+        val ring = focusRing ?: View(this).also {
+            it.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setStroke(dp(2), 0xFFFFD60A.toInt())
+            }
+            parent.addView(it, FrameLayout.LayoutParams(size, size))
+            focusRing = it
+        }
+        ring.animate().cancel()
+        ring.x = previewView.left + x - size / 2
+        ring.y = previewView.top + y - size / 2
+        ring.alpha = 1f
+        ring.scaleX = 1.4f
+        ring.scaleY = 1.4f
+        ring.animate().scaleX(1f).scaleY(1f).setDuration(200).withEndAction {
+            ring.animate().alpha(0f).setStartDelay(1200).setDuration(300).start()
+        }.setStartDelay(0).start()
     }
 
     private fun applyZoom(value: Float) {
+        if (value != zoom) captureManager.clearFocus()
         zoom = value.coerceIn(1f, 100f)
         // сколько может — кропает камера, остальное растягиваем на экране
         viewScale = zoom / captureManager.setZoom(zoom)
@@ -276,47 +332,44 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showAiState() {
-        aiButton.text = if (aiEnabled) "ИИ вкл" else "ИИ выкл"
-        aiButton.setTextColor(if (aiEnabled) 0xFFFFD54F.toInt() else 0x99FFFFFF.toInt())
+        val backend = aiBackend
+        aiButton.text = if (backend == null) "ИИ выкл" else "ИИ ${backend.label}"
+        aiButton.setTextColor(if (backend == null) 0x99FFFFFF.toInt() else 0xFFFFD54F.toInt())
     }
 
-    private fun progress(value: Float) {
-        if (value - postedProgress < 0.02f) return
+    private fun progress(value: Float, note: String = "") {
+        if (value - postedProgress < 0.01f) return
         postedProgress = value
         runOnUiThread {
             thumbView.progressTo(value)
-            statusText.text = "Обработка ${(value * 100).toInt()}%"
+            statusText.text = "${(value * 100).toInt()}% $note"
         }
     }
 
     /** ИИ-дорисовка (если включена) и доведение зум-снимка минимум до 2048 px. */
     private fun enhance(source: Bitmap, shot: Shot, info: StringBuilder): Bitmap {
         var result = source
-        if (shot.ai) {
+        val backend = shot.ai
+        if (backend != null) {
             try {
                 if (!NeuralUpscaler.available(this)) {
                     info.append("Модели ИИ нет в APK (см. build.yml)\n")
                 } else {
-                    val side = max(source.width, source.height)
-                    val passes = if (side <= 256) 2 else 1
+                    // один проход: повторный делает картинку пластиковой
+                    val factor = if (max(source.width, source.height) <= 1024) 4 else 2
                     val started = System.currentTimeMillis()
-                    for (pass in 0 until passes) {
-                        val current = max(result.width, result.height)
-                        val factor = if (current <= 1024) 4 else 2
-                        val out = NeuralUpscaler.upscale(this, result, factor, allowCpu = current <= 384) {
-                            progress(0.75f + 0.2f * (pass + it) / passes)
-                        }
-                        if (out == null) {
-                            info.append("ИИ пропущен: NPU недоступен (${NeuralUpscaler.npuError})\n")
-                            break
-                        }
-                        result = out.bitmap
-                        info.append("ИИ ×$factor на ${out.backend}\n")
+                    var first = 0L
+                    var firstDone = 0f
+                    result = NeuralUpscaler.upscale(this, source, factor, backend) {
+                        val now = System.currentTimeMillis()
+                        if (first == 0L) { first = now; firstDone = it }
+                        val left = if (it > firstDone) ((now - first) / (it - firstDone) * (1 - it) / 1000).toInt() else -1
+                        progress(0.6f + 0.35f * it, if (left >= 0) "• ИИ ещё ~$left с" else "• ИИ")
                     }
-                    info.append("ИИ: %.1f с\n".format((System.currentTimeMillis() - started) / 1000.0))
+                    info.append("ИИ x4plus ×$factor на ${backend.label}: %.1f с\n".format((System.currentTimeMillis() - started) / 1000.0))
                 }
             } catch (e: Throwable) {
-                info.append("ИИ не сработал: ${e.message}\n")
+                info.append("ИИ на ${backend.label} не запустился: ${e.message}\n")
             }
         }
         val side = max(result.width, result.height)
@@ -473,8 +526,14 @@ class MainActivity : AppCompatActivity() {
         modePhoto.setTextColor(if (value == Mode.PHOTO) on else off)
         modeNight.setTextColor(if (value == Mode.NIGHT) on else off)
         modeMoon.setTextColor(if (value == Mode.MOON) on else off)
+        modeMacro.setTextColor(if (value == Mode.MACRO) on else off)
+        captureManager.clearFocus()
         captureManager.setMoonPreview(value == Mode.MOON)
         if (value == Mode.MOON && zoom < 5f) applyZoom(10f)
+        if (value == Mode.MACRO && cameraReady) {
+            if (zoom < 2f) applyZoom(2f)
+            captureManager.focusAt(0.5f, 0.5f, true)
+        }
     }
 
     /** Сколько кадров серии можно держать в памяти одновременно вместе с буферами слияния. */
@@ -497,7 +556,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun runCapture() {
-        val shot = Shot(mode, jpegOrientation(), saveFormat, zoom, aiEnabled, snapshot())
+        val shot = Shot(mode, jpegOrientation(), saveFormat, zoom, aiBackend, snapshot())
         setShutterEnabled(false)
         postedProgress = 0f
         thumbView.start(shot.thumb)
@@ -600,7 +659,7 @@ class MainActivity : AppCompatActivity() {
             }
             if (format.jpg && bitmap == null && frames.isNotEmpty()) {
                 val merged = try {
-                    RawMerger.merge(frames, count, shotZoom) { progress(0.15f + 0.35f * it) }
+                    RawMerger.merge(frames, count, shotZoom) { progress(0.15f + 0.25f * it) }
                 } catch (oom: OutOfMemoryError) {
                     null
                 }
@@ -612,7 +671,8 @@ class MainActivity : AppCompatActivity() {
                         merged.image, merged.ref,
                         SimpleDebayer.Options(
                             night = night, minGain = minGain, crop = merged.crop,
-                            progress = { progress(0.5f + 0.25f * it) }
+                            denoiseStrength = if (shot.ai != null) 0.5f else 1f,
+                            progress = { progress(0.4f + 0.2f * it) }
                         )
                     )
                 }
@@ -663,7 +723,7 @@ class MainActivity : AppCompatActivity() {
             }
             if (format.raw) {
                 // DNG опорного кадра — отдельно, чтобы его сбой не ломал JPEG.
-                dngUri = try { GallerySaver.saveDng(this, r, baseName, exif) } catch (e: Exception) { null }
+                dngUri = try { GallerySaver.saveDng(this, r, baseName, jpegDeg, shotZoom) } catch (e: Exception) { null }
                 info.append(if (dngUri != null) "DNG (опорный кадр) сохранён\n" else "DNG не сохранён\n")
                 if (thumb == null && dngUri != null) thumb = shot.thumb
             }
