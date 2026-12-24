@@ -1,8 +1,7 @@
-name: Build debug APK
+name: ActionBuild
 
+# сборка только по кнопке: вкладка Actions → ActionBuild → Run workflow
 on:
-  push:
-    branches: [ "main" ]
   workflow_dispatch:
 
 jobs:
@@ -36,11 +35,17 @@ jobs:
           unzip -o /tmp/sr.zip -d /tmp/sr
           cp "$(find /tmp/sr -name '*.tflite' | head -n 1)" app/src/main/assets/sr.tflite
 
-      - name: Build debug APK
-        run: gradle assembleDebug --no-daemon
+      # лишняя копия Moon.kt, случайно залитая в ui/, ломает сборку
+      - name: Remove stray file
+        run: rm -f app/src/main/java/com/example/camaiapi/ui/Moon.kt
+
+      - name: Build APK
+        run: |
+          gradle assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk C.A.A.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v7
         with:
-          name: app-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: C.A.A.apk
+          archive: false
