@@ -39,6 +39,8 @@ import com.example.camaiapi.video.Luts
 import com.example.camaiapi.ui.BottomSheet
 import com.example.camaiapi.ui.LutStrip
 import com.example.camaiapi.ui.LutPreview
+import com.example.camaiapi.ui.ShutterRing
+import com.example.camaiapi.process.Quality
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.IntentFilter
@@ -74,7 +76,8 @@ class MainActivity : AppCompatActivity() {
     /** Настройки снимка, зафиксированные в момент нажатия на затвор. */
     private class Shot(
         val mode: Mode, val jpegDeg: Int, val format: SaveFormat,
-        val zoom: Float, val ai: Engine, val lut: String, val thumb: Bitmap?
+        val zoom: Float, val ai: Engine, val lut: String, val thumb: Bitmap?,
+        val quality: Quality
     )
 
     private var saveFormat = SaveFormat.RAW_JPG
@@ -90,6 +93,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private var engine = Engine.NPU
+    private var quality = Quality.HIGH
+    private lateinit var ring: ShutterRing
     private var lutName = "Без LUT"
     private lateinit var lutButton: TextView
     private var lutStrip: LutStrip? = null
@@ -237,8 +242,11 @@ class MainActivity : AppCompatActivity() {
         }
         val preferences = getPreferences(MODE_PRIVATE)
         engine = Engine.values().firstOrNull { it.name == preferences.getString("engine", null) } ?: Engine.NPU
+        quality = Quality.values().firstOrNull { it.name == preferences.getString("quality", null) } ?: Quality.HIGH
         showAiState()
         aiButton.setOnClickListener { pickEngine() }
+        ring = ShutterRing(this)
+        shutterButton.addView(ring, FrameLayout.LayoutParams(-1, -1))
         formatButton = findViewById(R.id.formatButton)
         saveFormat = SaveFormat.values().firstOrNull { it.name == preferences.getString("format", null) } ?: SaveFormat.RAW_JPG
         formatButton.text = saveFormat.label
@@ -419,29 +427,44 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun pickEngine() {
-        val sheet = BottomSheet(this, "ИИ-дорисовка")
+        val sheet = BottomSheet(this, "Обработка")
+        val processors = listOf(Engine.NPU, Engine.GPU, Engine.CPU)
         fun BottomSheet.build() {
-            fun choose(value: Engine) {
-                selectEngine(value)
+            fun refresh() {
                 clear()
                 build()
             }
-            val x4 = engine == Engine.NPU || engine == Engine.GPU || engine == Engine.CPU
-            val downloaded = File(filesDir, "models/adcsr_x4.onnx").exists()
-            card("Real-ESRGAN x4plus", "Быстрая. Убирает шум и подчёркивает детали", x4) {
-                if (!x4) choose(Engine.NPU)
+            val preferences = getPreferences(MODE_PRIVATE)
+            val model = when (engine) { Engine.ADCSR -> 1; Engine.OFF -> 2; else -> 0 }
+            val processor = if (engine in processors) processors.indexOf(engine)
+            else preferences.getInt("processor", 0)
+
+            section("Выбор модели:")
+            segmented(listOf("x4plus", "AdcSR", "Без ИИ"), model) {
+                selectEngine(when (it) { 0 -> processors[processor]; 1 -> Engine.ADCSR; else -> Engine.OFF })
+                refresh()
             }
-            if (x4) {
-                section("Где считать")
-                val processors = listOf(Engine.NPU, Engine.GPU, Engine.CPU)
-                segmented(listOf("Hexagon", "GPU", "CPU"), processors.indexOf(engine)) { choose(processors[it]) }
+            note(
+                when (model) {
+                    0 -> "Real-ESRGAN x4plus: быстрая, чистит шум и подчёркивает детали"
+                    1 -> "Диффузия, дорисовывает фактуры. Долго; первый раз скачает 914 МБ"
+                    else -> "Только склейка кадров и шумодав"
+                }
+            )
+            section("Выбор устройства расчёта:")
+            segmented(listOf("Hexagon", "GPU", "CPU"), if (model == 1) 2 else processor, model == 0) {
+                preferences.edit().putInt("processor", it).apply()
+                selectEngine(processors[it])
+                refresh()
             }
-            card(
-                "AdcSR · диффузия",
-                "Дорисовывает фактуры. CPU, долго. " + if (downloaded) "Модель скачана" else "Скачает 914 МБ",
-                engine == Engine.ADCSR
-            ) { choose(Engine.ADCSR) }
-            card("Без ИИ", "Только склейка кадров и шумодав", engine == Engine.OFF) { choose(Engine.OFF) }
+            if (model == 1) note("AdcSR пока считает только на CPU")
+            section("Качество:")
+            segmented(Quality.values().map { it.label }, quality.ordinal) {
+                quality = Quality.values()[it]
+                preferences.edit().putString("quality", quality.name).apply()
+                refresh()
+            }
+            note("Выше качество — меньше шумодава и мыла, больше резкости и дольше расчёт")
         }
         sheet.show { build() }
     }
@@ -659,7 +682,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun runCapture() {
         capturing = true
-        val shot = Shot(mode, jpegOrientation(), saveFormat, zoom, engine, lutName, snapshot())
+        val shot = Shot(mode, jpegOrientation(), saveFormat, zoom, engine, lutName, snapshot(), quality)
         setShutterEnabled(false)
         postedProgress = 0f
         thumbView.start(shot.thumb)
@@ -668,6 +691,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun captureFailed(message: String?) {
+        stopRing()
         runOnUiThread {
             capturing = false
             thumbView.finish(null)
@@ -678,6 +702,20 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun startRing(estimateMs: Long) {
+        shutterButton.alpha = 1f
+        ring.start(estimateMs)
+        captureManager.onFrame = { done, total -> runOnUiThread { ring.frames(done, total) } }
+    }
+
+    private fun stopRing() {
+        captureManager.onFrame = null
+        runOnUiThread {
+            ring.finish()
+            if (!shutterButton.isEnabled) shutterButton.alpha = 0.4f
+        }
+    }
+
     private fun captureSeries(shot: Shot) {
         val night = shot.mode == Mode.NIGHT
         // Только RAW: слияния нет, хватит 3 кадров, чтобы выбрать самый резкий.
@@ -685,11 +723,15 @@ class MainActivity : AppCompatActivity() {
         val maxFrames = if (shot.format.jpg) memoryFrames else minOf(3, memoryFrames)
         val plan = captureManager.planBurst(night, maxFrames, protectHighlights = shot.format.jpg)
         statusText.text = if (night) "Не двигайся…" else "Снимаю…"
+        startRing(plan.frames * maxOf(plan.exposureNs / 1_000_000L, 33L) + 400L)
         captureManager.captureBurst(
             frameCount = plan.frames,
             exposureTimeNs = plan.exposureNs,
             iso = plan.iso,
-            onResult = { frames -> processor.execute { processBurst(frames, plan.note, plan.minGain, shot) } },
+            onResult = { frames ->
+                stopRing()
+                processor.execute { processBurst(frames, plan.note, plan.minGain, shot) }
+            },
             onError = { e -> captureFailed(e.message) }
         )
     }
@@ -697,6 +739,7 @@ class MainActivity : AppCompatActivity() {
     /** Луна: сначала пробный кадр для замера яркости, потом серия. */
     private fun captureMoon(shot: Shot) {
         statusText.text = "Луна: замер…"
+        startRing(2000L)
         val (exposure, iso) = captureManager.moonExposure()
         measureMoon(shot, exposure, iso, 0)
     }
@@ -727,6 +770,7 @@ class MainActivity : AppCompatActivity() {
                             infinityFocus = true,
                             onResult = { frames ->
                                 val note = "%d × 1/%d с, ISO %d".format(count, 1_000_000_000L / corrected, iso)
+                                stopRing()
                                 processor.execute { processBurst(frames, note, 1f, shot) }
                             },
                             onError = { e -> captureFailed(e.message) }
@@ -784,7 +828,8 @@ class MainActivity : AppCompatActivity() {
                         merged.image, merged.ref,
                         SimpleDebayer.Options(
                             night = night, minGain = minGain, crop = merged.crop,
-                            denoiseStrength = if (shot.ai != Engine.OFF) 0.5f else 1f,
+                            denoiseStrength = if (shot.ai != Engine.OFF) shot.quality.denoiseAi else shot.quality.denoisePlain,
+                            sharpen = shot.quality.sharpen,
                             progress = { progress(0.4f + 0.5f * it) }
                         )
                     )
@@ -885,7 +930,7 @@ class MainActivity : AppCompatActivity() {
                 thumbView.start(thumb)
                 statusText.text = "ИИ запускается…"
                 try {
-                    AiService.start(this, input, name, aiExif, shot.ai.name, shot.lut, if (shotZoom > 1.001f) 2048 else 0)
+                    AiService.start(this, input, name, aiExif, shot.ai.name, shot.lut, if (shotZoom > 1.001f) 2048 else 0, shot.quality.name)
                 } catch (e: Exception) {
                     thumbView.finish(thumb)
                     lastCaptureInfo += "\nИИ не запустился: ${e.message}"
