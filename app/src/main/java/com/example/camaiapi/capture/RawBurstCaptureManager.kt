@@ -333,11 +333,12 @@ class RawBurstCaptureManager(context: Context) {
         return ns.coerceIn(range.first, maxOf(range.first, minOf(33_000_000L, range.last)))
     }
 
-    /** Стартовые настройки для луны: 1/2000 с, ISO 100. */
+    /** Стартовые настройки для луны: то, что насчитала автоэкспозиция, переведённое в ISO 100. */
     fun moonExposure(): Pair<Long, Int> {
         val range = isoRange
         val iso = if (range == null) 100 else 100.coerceIn(range.first, range.last)
-        return clampExposure(500_000L) to iso
+        val exposure = if (lastAeExposureNs > 0L && lastAeIso > 0) lastAeExposureNs * lastAeIso / iso else 500_000L
+        return clampExposure(exposure) to iso
     }
 
     private var focusRegion: MeteringRectangle? = null
@@ -399,15 +400,16 @@ class RawBurstCaptureManager(context: Context) {
         val surface = previewSurface ?: return null
         return device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
             addTarget(surface)
-            if (moonPreview && manualSensorSupported) {
-                // луна яркая: короткая выдержка, иначе на экране белое пятно
-                val (exposure, iso) = moonExposure()
-                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-                set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposure)
-                set(CaptureRequest.SENSOR_SENSITIVITY, iso)
-                set(CaptureRequest.SENSOR_FRAME_DURATION, 33_000_000L)
-                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-                set(CaptureRequest.LENS_FOCUS_DISTANCE, 0f)
+            if (moonPreview) {
+                // автоэкспозиция (экран не чернеет), замер по центру и чуть темнее, чтобы луна не выгорала
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                val step = characteristicsStatic?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat()
+                val range = characteristicsStatic?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+                if (step != null && step > 0f && range != null) {
+                    val steps = Math.round(-1.5f / step).coerceIn(range.lower, range.upper)
+                    set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, steps)
+                }
             } else {
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                 val region = focusRegion
@@ -425,6 +427,13 @@ class RawBurstCaptureManager(context: Context) {
                 val left = (a.width() - w) / 2
                 val top = (a.height() - h) / 2
                 set(CaptureRequest.SCALER_CROP_REGION, Rect(left, top, left + w, top + h))
+                if (moonPreview) {
+                    val size = (w / 10).coerceAtLeast(16)
+                    set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(MeteringRectangle(
+                        a.width() / 2 - size / 2, a.height() / 2 - size / 2, size, size,
+                        MeteringRectangle.METERING_WEIGHT_MAX - 1
+                    )))
+                }
             }
         }
     }
