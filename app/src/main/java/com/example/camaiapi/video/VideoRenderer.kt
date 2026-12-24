@@ -23,6 +23,7 @@ class VideoRenderer(
     private val screen: Surface,
     private val width: Int,
     private val height: Int,
+    private val steady: Stabilizer?,
     private val onReady: (Surface) -> Unit
 ) {
     private val thread = HandlerThread("video-gl").apply { start() }
@@ -146,6 +147,11 @@ class VideoRenderer(
         GLES30.glUniformMatrix4fv(uniform(denoiseProgram, "uMatrix"), 1, false, matrix, 0)
         GLES30.glUniform1f(uniform(denoiseProgram, "uStrength"), if (!denoise) 0f else if (light) 0.6f else 0.4f)
         GLES30.glUniform2f(uniform(denoiseProgram, "uTexel"), 1f / width, 1f / height)
+        val shift = steady?.correction(texture.timestamp) ?: floatArrayOf(0f, 0f, 0f)
+        GLES30.glUniform2f(uniform(denoiseProgram, "uSize"), width.toFloat(), height.toFloat())
+        GLES30.glUniform2f(uniform(denoiseProgram, "uShift"), shift[0], shift[1])
+        GLES30.glUniform1f(uniform(denoiseProgram, "uRoll"), shift[2])
+        GLES30.glUniform1f(uniform(denoiseProgram, "uCrop"), if (steady != null) Stabilizer.CROP else 1f)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
@@ -260,7 +266,16 @@ uniform float uStrength;
 uniform vec2 uTexel;
 in vec2 vUv;
 out vec4 color;
-vec3 camera(vec2 uv) { return texture(uCamera, (uMatrix * vec4(uv, 0.0, 1.0)).xy).rgb; }
+uniform vec2 uSize;
+uniform vec2 uShift;
+uniform float uRoll;
+uniform float uCrop;
+vec3 camera(vec2 uv) {
+    vec2 p = (uv - 0.5) * uSize / uCrop;
+    p = mat2(cos(uRoll), sin(uRoll), -sin(uRoll), cos(uRoll)) * p + uShift;
+    uv = p / uSize + 0.5;
+    return texture(uCamera, (uMatrix * vec4(uv, 0.0, 1.0)).xy).rgb;
+}
 void main() {
     vec3 now = camera(vUv);
     vec3 low = now;
