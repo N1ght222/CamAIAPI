@@ -26,6 +26,7 @@ import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Range
+import android.util.Size
 import android.view.Gravity
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -167,7 +168,8 @@ class VideoController(
         val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
         // постоянные fps — чёткое движение; низкая нижняя граница — светлее, но со смазом
         val matching = ranges?.filter { it.upper == fps }
-        val range: Range<Int>? = if (longExposure) matching?.minByOrNull { it.lower } else matching?.maxByOrNull { it.lower }
+        var range: Range<Int>? = if (longExposure) matching?.minByOrNull { it.lower } else matching?.maxByOrNull { it.lower }
+        if (range == null && fps == 60) range = Range(60, 60)
         try {
             manager.openCamera(id, object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
@@ -181,7 +183,7 @@ class VideoController(
                             try {
                                 val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
                                 builder.addTarget(target)
-                                if (range != null) builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
+                                range?.let { builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
                                 builder.set(
                                     CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                                     if (stabilization == 1) CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
@@ -248,7 +250,7 @@ class VideoController(
     private val ticker = object : Runnable {
         override fun run() {
             val s = (SystemClock.elapsedRealtime() - startedAt) / 1000
-            onStatus("● %02d:%02d".format(s / 60, s % 60))
+            onStatus("● %02d:%02d · %d fps".format(s / 60, s % 60, renderer?.measuredFps ?: 0))
             main.postDelayed(this, 500)
         }
     }
@@ -411,7 +413,11 @@ class VideoController(
             }
         }
         val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-        val rates = listOf(24, 30, 60).filter { rate -> ranges?.any { it.upper == rate } == true }
+        val rates = listOf(24, 30, 60).filter { rate -> ranges?.any { it.upper == rate } == true }.toMutableList()
+        // прошивка может не объявить 60 fps в диапазонах экспозиции, хотя поток такой скорости отдаёт
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val fast = map?.getOutputMinFrameDuration(android.graphics.SurfaceTexture::class.java, Size(longSide, shortSide)) ?: 0L
+        if (60 !in rates && fast in 1L..16_700_000L) rates.add(60)
         return sizes.ifEmpty { listOf(1080) } to rates.ifEmpty { listOf(30) }
     }
 

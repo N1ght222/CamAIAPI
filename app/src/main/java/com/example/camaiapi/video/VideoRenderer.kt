@@ -31,6 +31,11 @@ class VideoRenderer(
 
     @Volatile var light = true
     @Volatile var denoise = true
+    /** Сколько кадров в секунду реально приходит и обрабатывается. */
+    @Volatile var measuredFps = 0
+        private set
+    private var fpsFrames = 0
+    private var fpsStart = 0L
 
     private val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
     private var config: EGLConfig? = null
@@ -137,6 +142,13 @@ class VideoRenderer(
         if (released) return
         val texture = surfaceTexture ?: return
         texture.updateTexImage()
+        fpsFrames++
+        val now = System.nanoTime()
+        if (now - fpsStart >= 1_000_000_000L) {
+            measuredFps = if (fpsStart == 0L) 0 else Math.round(fpsFrames * 1e9f / (now - fpsStart))
+            fpsFrames = 0
+            fpsStart = now
+        }
         texture.getTransformMatrix(matrix)
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, buffers[current])
