@@ -48,7 +48,14 @@ import android.content.IntentFilter
 import java.io.File
 import com.example.camaiapi.ui.ProgressThumbView
 import com.example.camaiapi.ui.ZoomControlView
-import com.example.camaiapi.video.VideoActivity
+import com.example.camaiapi.video.VideoController
+import com.example.camaiapi.ui.MoonFinderView
+import com.example.camaiapi.ui.RecordDot
+import com.example.camaiapi.ui.pressable
+import android.app.ActivityManager
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.widget.ImageView
 import com.example.camaiapi.process.Parallel
 import com.example.camaiapi.process.SimpleDebayer
 import com.example.camaiapi.ui.AutoFitTextureView
@@ -72,28 +79,32 @@ class MainActivity : AppCompatActivity() {
         JPG_ONLY("JPG", true, false)
     }
 
-    private enum class Mode(val label: String) { PHOTO("фото"), NIGHT("ночь"), MACRO("макро"), MOON("луна") }
+    private enum class Mode(val label: String) { PHOTO("фото"), NIGHT("ночь"), MACRO("макро"), MOON("луна"), VIDEO("видео") }
 
     /** Настройки снимка, зафиксированные в момент нажатия на затвор. */
     private class Shot(
         val mode: Mode, val jpegDeg: Int, val format: SaveFormat,
         val zoom: Float, val ai: Engine, val lut: String, val thumb: Bitmap?,
-        val quality: Quality
+        val quality: Quality, val processor: String
     )
 
     private var saveFormat = SaveFormat.RAW_JPG
     private lateinit var formatButton: TextView
     private lateinit var aiButton: TextView
     private lateinit var zoomControl: ZoomControlView
-    private enum class Engine(val chip: String, val title: String) {
-        NPU("ИИ NPU", "Real-ESRGAN x4plus · Hexagon"),
-        GPU("ИИ GPU", "Real-ESRGAN x4plus · GPU"),
-        CPU("ИИ CPU", "Real-ESRGAN x4plus · CPU"),
-        ADCSR("AdcSR", "AdcSR, диффузия · CPU, долго (скачает 914 МБ)"),
-        OFF("ИИ выкл", "Без ИИ")
-    }
+    private enum class Engine { X4, ADCSR, OFF }
 
-    private var engine = Engine.NPU
+    private var engine = Engine.X4
+    private var processorChoice = "NPU"
+    private var frameCount = 0 // 0 — авто
+    private var moonArrows = true
+    private lateinit var video: VideoController
+    private lateinit var moonFinder: MoonFinderView
+    private lateinit var recordDot: RecordDot
+    private lateinit var modeVideo: TextView
+    private var cover: ImageView? = null
+    private val hideCoverTimeout = Runnable { hideCover() }
+    private val audioPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
     private var quality = Quality.HIGH
     private lateinit var ring: ShutterRing
     private var lutName = "Без LUT"
@@ -108,7 +119,8 @@ class MainActivity : AppCompatActivity() {
     private val lutImport = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             try {
-                selectLut(Luts.importCube(this, uri, lutDir))
+                val name = Luts.importCube(this, uri, lutDir)
+                if (mode == Mode.VIDEO) video.selectLut(name) else selectLut(name)
             } catch (e: Exception) {
                 statusText.text = "LUT не подошёл: ${e.message}"
             }
@@ -135,7 +147,9 @@ class MainActivity : AppCompatActivity() {
             }
             thumbView.finish(thumb)
             lastCaptureInfo += "\n$text"
-            statusText.text = if (uri != null) "ИИ готово ✓" else "ИИ не удался (см. i)"
+            if (mode != Mode.VIDEO) {
+                statusText.text = if (text.startsWith("ИИ не справился")) "ИИ не вышел (см. i)" else "Готово ✓"
+            }
             updateDebug()
         }
     }
@@ -238,29 +252,44 @@ class MainActivity : AppCompatActivity() {
         aiButton = findViewById(R.id.aiButton)
         modeMacro = findViewById(R.id.modeMacro)
         modeMacro.setOnClickListener { setMode(Mode.MACRO) }
-        findViewById<TextView>(R.id.modeVideo).setOnClickListener {
-            startActivity(Intent(this, VideoActivity::class.java))
-        }
+        modeVideo = findViewById(R.id.modeVideo)
+        modeVideo.setOnClickListener { setMode(Mode.VIDEO) }
         val preferences = getPreferences(MODE_PRIVATE)
-        engine = Engine.values().firstOrNull { it.name == preferences.getString("engine", null) } ?: Engine.NPU
+        engine = Engine.values().firstOrNull { it.name == preferences.getString("model", null) } ?: Engine.X4
+        processorChoice = preferences.getString("proc", null) ?: "NPU"
+        frameCount = preferences.getInt("frames", 0)
+        moonArrows = preferences.getBoolean("moonArrows", true)
         quality = Quality.values().firstOrNull { it.name == preferences.getString("quality", null) } ?: Quality.HIGH
         showAiState()
-        aiButton.setOnClickListener { pickEngine() }
+        aiButton.setOnClickListener {
+            if (mode == Mode.VIDEO) {
+                video.light = !video.light
+                showAiState()
+            } else {
+                pickEngine()
+            }
+        }
         ring = ShutterRing(this)
         shutterButton.addView(ring, FrameLayout.LayoutParams(-1, -1))
         formatButton = findViewById(R.id.formatButton)
         saveFormat = SaveFormat.values().firstOrNull { it.name == preferences.getString("format", null) } ?: SaveFormat.RAW_JPG
         formatButton.text = saveFormat.label
-        formatButton.setOnClickListener { pickFormat() }
+        formatButton.setOnClickListener {
+            if (mode == Mode.VIDEO) video.showSettings { formatButton.text = video.label() } else pickFormat()
+        }
         lutButton = findViewById(R.id.lutButton)
         selectLut(preferences.getString("lut", null) ?: "Без LUT")
-        lutButton.setOnClickListener { pickLut() }
+        lutButton.setOnClickListener { if (mode == Mode.VIDEO) video.toggleLuts() else pickLut() }
         ContextCompat.registerReceiver(
             this, aiReceiver, IntentFilter(AiService.ACTION), ContextCompat.RECEIVER_NOT_EXPORTED
         )
         captureManager = RawBurstCaptureManager(this)
         setupZoom()
+        setupVideo()
         setMode(Mode.PHOTO)
+        listOf(aiButton, formatButton, lutButton, modePhoto, modeNight, modeMacro, modeMoon, modeVideo, infoButton, thumbView)
+            .forEach { it.pressable() }
+        Updater.check(this, false)
         setShutterEnabled(false)
 
         // Отступы под вырез/жестовую панель.
@@ -295,6 +324,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         shutterButton.setOnClickListener {
+            if (mode == Mode.VIDEO) {
+                video.toggleRecord()
+                return@setOnClickListener
+            }
             if (!cameraReady) return@setOnClickListener
             runCapture()
         }
@@ -329,7 +362,13 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("ClickableViewAccessibility")
     private fun setupZoom() {
         zoomControl = findViewById(R.id.zoomControl)
-        zoomControl.onZoom = { applyZoom(it) }
+        zoomControl.onZoom = {
+            if (mode == Mode.VIDEO) {
+                zoomControl.zoom = video.setZoom(it)
+            } else {
+                applyZoom(it)
+            }
+        }
         val pinch = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 applyZoom(zoom * detector.scaleFactor)
@@ -347,6 +386,109 @@ class MainActivity : AppCompatActivity() {
             pinch.onTouchEvent(e)
             if (!pinch.isInProgress) taps.onTouchEvent(e)
             true
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupVideo() {
+        val container = previewView.parent as FrameLayout
+        video = VideoController(
+            this, container,
+            orientation = { deviceOrientation },
+            onReady = { hideCover(); if (mode == Mode.VIDEO) setShutterEnabled(true) },
+            onStatus = { if (mode == Mode.VIDEO) statusText.text = it },
+            onRecording = { recording ->
+                recordDot.setRecording(recording)
+                modePhoto.isEnabled = !recording
+                listOf(modePhoto, modeNight, modeMacro, modeMoon, modeVideo).forEach {
+                    it.isEnabled = !recording
+                    it.animate().alpha(if (recording) 0.2f else 1f).setDuration(200).start()
+                }
+            },
+            onImportLut = { lutImport.launch(arrayOf("*/*")) }
+        )
+        val pinch = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                zoomControl.zoom = video.setZoom(video.zoom * detector.scaleFactor)
+                return true
+            }
+        })
+        video.view.setOnTouchListener { _, e -> pinch.onTouchEvent(e); true }
+        moonFinder = MoonFinderView(this)
+        moonFinder.visibility = View.GONE
+        container.addView(moonFinder, FrameLayout.LayoutParams(-1, -1))
+        recordDot = RecordDot(this)
+        recordDot.alpha = 0f
+        shutterButton.addView(recordDot, FrameLayout.LayoutParams(-1, -1))
+    }
+
+    /** Размытый кадр поверх видоискателя, пока камера перестраивается: плавный переход вместо рывка. */
+    private fun showCover(snapshot: Bitmap?) {
+        val container = previewView.parent as FrameLayout
+        val view = cover ?: ImageView(this).also {
+            it.scaleType = ImageView.ScaleType.FIT_XY
+            container.addView(it, 2, FrameLayout.LayoutParams(-1, -1))
+            cover = it
+        }
+        view.animate().cancel()
+        view.setBackgroundColor(Color.BLACK)
+        view.setImageBitmap(snapshot)
+        view.imageAlpha = 170
+        view.visibility = View.VISIBLE
+        view.alpha = 0f
+        view.animate().alpha(1f).setDuration(160).start()
+        view.removeCallbacks(hideCoverTimeout)
+        view.postDelayed(hideCoverTimeout, 2500)
+    }
+
+    private fun hideCover() {
+        val view = cover ?: return
+        view.removeCallbacks(hideCoverTimeout)
+        view.animate().alpha(0f).setDuration(380).withEndAction { view.visibility = View.GONE }.start()
+    }
+
+    private fun enterVideo() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            audioPermission.launch(Manifest.permission.RECORD_AUDIO)
+        }
+        if (lutStrip != null) pickLut()
+        showCover(previewView.getBitmap(36, 48))
+        setShutterEnabled(false)
+        cameraReady = false
+        opening = false
+        captureManager.close()
+        previewView.visibility = View.INVISIBLE
+        focusRing?.alpha = 0f
+        shutterInner.animate().alpha(0f).setDuration(200).start()
+        recordDot.animate().alpha(1f).setDuration(200).start()
+        video.open()
+        zoomControl.zoom = video.zoom
+        statusText.text = "Видео"
+        formatButton.text = video.label()
+        showAiState()
+    }
+
+    private fun exitVideo() {
+        showCover(null)
+        video.close()
+        previewView.visibility = View.VISIBLE
+        shutterInner.animate().alpha(1f).setDuration(200).start()
+        recordDot.animate().alpha(0f).setDuration(200).start()
+        setShutterEnabled(false)
+        formatButton.text = saveFormat.label
+        zoomControl.zoom = zoom
+        showAiState()
+        tryOpenCamera()
+    }
+
+    /** Стрелки к луне работают только в режиме «Луна». */
+    private fun updateMoonFinder() {
+        if (mode == Mode.MOON && moonArrows && cameraReady) {
+            moonFinder.start(
+                { previewView.getBitmap(90, 120) }, captureManager.focalFractions(), { zoom }, { viewScale }
+            )
+        } else {
+            moonFinder.stop()
         }
     }
 
@@ -393,8 +535,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showAiState() {
-        aiButton.text = engine.chip
-        aiButton.setTextColor(if (engine == Engine.OFF) 0x99FFFFFF.toInt() else 0xFFFFD54F.toInt())
+        val inVideo = mode == Mode.VIDEO
+        val active = if (inVideo) video.light else engine != Engine.OFF
+        aiButton.text = when {
+            inVideo -> if (video.light) "Свет вкл" else "Свет выкл"
+            engine == Engine.OFF -> "ИИ выкл"
+            else -> (if (engine == Engine.X4) "x4 " else "AdcSR ") + processorChoice
+        }
+        aiButton.setTextColor(if (active) 0xFFFFD54F.toInt() else 0x99FFFFFF.toInt())
     }
 
     private fun pickFormat() {
@@ -416,10 +564,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun selectEngine(value: Engine) {
+    private fun selectEngine(value: Engine, processor: String) {
         engine = value
+        processorChoice = processor
         showAiState()
-        getPreferences(MODE_PRIVATE).edit().putString("engine", engine.name).apply()
+        getPreferences(MODE_PRIVATE).edit().putString("model", engine.name).putString("proc", processor).apply()
         if (engine != Engine.OFF && Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -429,43 +578,59 @@ class MainActivity : AppCompatActivity() {
 
     private fun pickEngine() {
         val sheet = BottomSheet(this, "Обработка")
-        val processors = listOf(Engine.NPU, Engine.GPU, Engine.CPU)
         fun BottomSheet.build() {
             fun refresh() {
                 clear()
                 build()
             }
             val preferences = getPreferences(MODE_PRIVATE)
-            val model = when (engine) { Engine.ADCSR -> 1; Engine.OFF -> 2; else -> 0 }
-            val processor = if (engine in processors) processors.indexOf(engine)
-            else preferences.getInt("processor", 0)
+            val processors = listOf("NPU", "CPU")
 
             section("Выбор модели:")
-            segmented(listOf("x4plus", "AdcSR", "Без ИИ"), model) {
-                selectEngine(when (it) { 0 -> processors[processor]; 1 -> Engine.ADCSR; else -> Engine.OFF })
+            segmented(listOf("x4plus", "AdcSR", "Без ИИ"), engine.ordinal) {
+                selectEngine(Engine.values()[it], processorChoice)
                 refresh()
             }
             note(
-                when (model) {
-                    0 -> "Real-ESRGAN x4plus: быстрая, чистит шум и подчёркивает детали"
-                    1 -> "Диффузия, дорисовывает фактуры. Долго; первый раз скачает 914 МБ"
-                    else -> "Только склейка кадров и шумодав"
+                when (engine) {
+                    Engine.X4 -> "Real-ESRGAN x4plus: быстрая, чистит шум и подчёркивает детали"
+                    Engine.ADCSR -> "Диффузия, дорисовывает фактуры. Долго; первый раз скачает 914 МБ"
+                    Engine.OFF -> "Только склейка кадров и шумодав"
                 }
             )
             section("Выбор устройства расчёта:")
-            segmented(listOf("Hexagon", "GPU", "CPU"), if (model == 1) 2 else processor, model == 0) {
-                preferences.edit().putInt("processor", it).apply()
-                selectEngine(processors[it])
+            segmented(listOf("Hexagon NPU", "CPU"), processors.indexOf(processorChoice), engine != Engine.OFF) {
+                selectEngine(engine, processors[it])
                 refresh()
             }
-            if (model == 1) note("AdcSR пока считает только на CPU")
             section("Качество:")
             segmented(Quality.values().map { it.label }, quality.ordinal) {
                 quality = Quality.values()[it]
                 preferences.edit().putString("quality", quality.name).apply()
                 refresh()
             }
-            note("Выше качество — меньше шумодава и мыла, больше резкости и дольше расчёт")
+            note("Ultra Pro Res: AdcSR на зуме считает по увеличенному кадру — больше фактуры, в 4 раза дольше")
+            extra {
+                val counts = listOf(0, 4, 8, 12)
+                section("Кадров в серии:")
+                segmented(listOf("Авто", "4", "8", "12"), counts.indexOf(frameCount).coerceAtLeast(0)) {
+                    frameCount = counts[it]
+                    preferences.edit().putInt("frames", frameCount).apply()
+                    refresh()
+                }
+                note("Авто: 8, в темноте 12. Больше кадров — меньше шума")
+                section("Стрелки к луне:")
+                segmented(listOf("Выкл", "Вкл"), if (moonArrows) 1 else 0) {
+                    moonArrows = it == 1
+                    preferences.edit().putBoolean("moonArrows", moonArrows).apply()
+                    updateMoonFinder()
+                    refresh()
+                }
+                card("Проверить обновления", "Скачает новую сборку прямо в приложении", false) {
+                    dismiss()
+                    Updater.check(this@MainActivity, true)
+                }
+            }
         }
         sheet.show { build() }
     }
@@ -521,6 +686,8 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         if (orientationListener.canDetectOrientation()) orientationListener.enable()
+        publishPending()
+        if (mode == Mode.VIDEO) video.open()
         if (previewView.isAvailable && hasAllPermissions() && !cameraReady) {
             tryOpenCamera()
         }
@@ -529,6 +696,8 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         orientationListener.disable()
+        video.close()
+        moonFinder.stop()
         cameraReady = false
         opening = false
         setShutterEnabled(false)
@@ -565,7 +734,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun tryOpenCamera() {
-        if (opening || cameraReady) return
+        if (mode == Mode.VIDEO || opening || cameraReady) return
         val id = cameraId ?: return
         val size = previewSize ?: return
         val texture = previewView.surfaceTexture ?: return
@@ -582,6 +751,8 @@ class MainActivity : AppCompatActivity() {
                     cameraReady = true
                     setShutterEnabled(true)
                     applyZoom(zoom)
+                    hideCover()
+                    updateMoonFinder()
                     statusText.text = "RAW • ${rawSize?.width}×${rawSize?.height}"
                     updateDebug()
                 }
@@ -647,16 +818,33 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setMode(value: Mode) {
+        val previous = mode
+        if (video.isRecording) return
         mode = value
+        // выбранный режим плавно увеличивается
+        listOf(modePhoto, modeNight, modeMacro, modeMoon, modeVideo).forEachIndexed { i, item ->
+            val selected = listOf(Mode.PHOTO, Mode.NIGHT, Mode.MACRO, Mode.MOON, Mode.VIDEO)[i] == value
+            item.animate().scaleX(if (selected) 1.12f else 1f).scaleY(if (selected) 1.12f else 1f).setDuration(220).start()
+        }
         val on = 0xFFFFD54F.toInt()
         val off = 0x99FFFFFF.toInt()
         modePhoto.setTextColor(if (value == Mode.PHOTO) on else off)
         modeNight.setTextColor(if (value == Mode.NIGHT) on else off)
         modeMoon.setTextColor(if (value == Mode.MOON) on else off)
         modeMacro.setTextColor(if (value == Mode.MACRO) on else off)
+        modeVideo.setTextColor(if (value == Mode.VIDEO) on else off)
+        if (value == Mode.VIDEO) {
+            moonFinder.stop()
+            if (previous != Mode.VIDEO) enterVideo()
+            return
+        }
         captureManager.clearFocus()
         captureManager.setMoonPreview(value == Mode.MOON)
-        if (value == Mode.MOON && zoom < 5f) applyZoom(10f)
+        if (previous == Mode.VIDEO) exitVideo()
+        updateMoonFinder()
+        if (value == Mode.MOON && zoom < 5f) {
+            if (cameraReady) applyZoom(10f) else zoom = 10f
+        }
         if (value == Mode.MACRO && cameraReady) {
             if (zoom < 2f) applyZoom(2f)
             captureManager.focusAt(0.5f, 0.5f, true)
@@ -684,7 +872,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun runCapture() {
         capturing = true
-        val shot = Shot(mode, jpegOrientation(), saveFormat, zoom, engine, lutName, snapshot(), quality)
+        val shot = Shot(
+            mode, jpegOrientation(), saveFormat, zoom, engine, lutName, snapshot(), quality, processorChoice
+        )
         setShutterEnabled(false)
         postedProgress = 0f
         thumbView.start(shot.thumb)
@@ -723,7 +913,7 @@ class MainActivity : AppCompatActivity() {
         // Только RAW: слияния нет, хватит 3 кадров, чтобы выбрать самый резкий.
         val memoryFrames = maxFramesForMemory(shot.zoom)
         val maxFrames = if (shot.format.jpg) memoryFrames else minOf(3, memoryFrames)
-        val plan = captureManager.planBurst(night, maxFrames, protectHighlights = shot.format.jpg)
+        val plan = captureManager.planBurst(night, maxFrames, protectHighlights = shot.format.jpg, wanted = frameCount)
         statusText.text = if (night) "Не двигайся…" else "Снимаю…"
         startRing(plan.frames * maxOf(plan.exposureNs / 1_000_000L, 33L) + 400L)
         captureManager.captureBurst(
@@ -882,6 +1072,7 @@ class MainActivity : AppCompatActivity() {
         progress(0.96f)
 
         var jpegUri: Uri? = null
+        var fallback: File? = null // обычный снимок, который ждёт результата ИИ
         var dngUri: Uri? = null
         var thumb: Bitmap? = null
         var aiName: String? = null
@@ -895,12 +1086,26 @@ class MainActivity : AppCompatActivity() {
             aiExif = exif
             if (format.jpg && bmp != null) {
                 try {
-                    jpegUri = GallerySaver.saveJpeg(this, bmp, baseName, exif)
+                    if (aiInput != null) {
+                        // в галерею пойдёт только итог ИИ; обычный снимок держим про запас
+                        val folder = File(filesDir, "pending").apply { mkdirs() }
+                        val file = File(folder, "${baseName}_$exif.jpg")
+                        file.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+                        fallback = file
+                    } else {
+                        jpegUri = GallerySaver.saveJpeg(this, bmp, baseName, exif)
+                    }
                     thumb = makeThumb(bmp, jpegDeg)
                 } catch (e: Exception) {
                     info.append("Ошибка JPEG: ${e.message}\n")
                 }
-                info.append(if (jpegUri != null) "JPEG сохранён в галерею\n" else "Не удалось сохранить JPEG\n")
+                info.append(
+                    when {
+                        fallback != null -> "Ждём ИИ: в галерею попадёт итоговый снимок\n"
+                        jpegUri != null -> "JPEG сохранён в галерею\n"
+                        else -> "Не удалось сохранить JPEG\n"
+                    }
+                )
                 if (shot.mode != Mode.MOON) info.append(SimpleDebayer.lastReport).append('\n')
             }
             if (format.raw) {
@@ -914,7 +1119,7 @@ class MainActivity : AppCompatActivity() {
             (System.currentTimeMillis() - t0) / 1000.0, Parallel.threads))
 
         val savedUri = jpegUri ?: dngUri
-        val complete = (!format.jpg || jpegUri != null) && (!format.raw || dngUri != null)
+        val complete = (!format.jpg || jpegUri != null || fallback != null) && (!format.raw || dngUri != null)
         runOnUiThread {
             lastCaptureInfo = info.toString()
             statusText.text = when {
@@ -927,12 +1132,15 @@ class MainActivity : AppCompatActivity() {
             capturing = false
             val input = aiInput
             val name = aiName
-            if (input != null && name != null && jpegUri != null) {
-                // обычный снимок уже в галерее; ИИ-копия появится рядом
+            val spare = fallback
+            if (input != null && name != null && spare != null) {
                 thumbView.start(thumb)
                 statusText.text = "ИИ запускается…"
                 try {
-                    AiService.start(this, input, name, aiExif, shot.ai.name, shot.lut, if (shotZoom > 1.001f) 2048 else 0, shot.quality.name)
+                    AiService.start(
+                        this, input, spare, name, aiExif, shot.ai.name, shot.processor, shot.lut,
+                        if (shotZoom > 1.001f) 2048 else 0, shot.quality.name
+                    )
                 } catch (e: Exception) {
                     thumbView.finish(thumb)
                     lastCaptureInfo += "\nИИ не запустился: ${e.message}"
@@ -942,6 +1150,26 @@ class MainActivity : AppCompatActivity() {
             }
             setShutterEnabled(true)
             updateDebug()
+        }
+    }
+
+    /** Снимки, которые ИИ так и не обработал (процесс убит), отдаём в галерею как есть. */
+    private fun publishPending() {
+        if (capturing) return
+        val manager = getSystemService(ACTIVITY_SERVICE) as ActivityManager
+        if (manager.runningAppProcesses?.any { it.processName.endsWith(":ai") } == true) return
+        processor.execute {
+            File(filesDir, "pending").listFiles()?.forEach { file ->
+                if (System.currentTimeMillis() - file.lastModified() < 60_000) return@forEach
+                try {
+                    val picture = BitmapFactory.decodeFile(file.path) ?: return@forEach
+                    val base = file.nameWithoutExtension
+                    val exif = base.substringAfterLast('_').toIntOrNull() ?: 1
+                    if (GallerySaver.saveJpeg(this, picture, base.substringBeforeLast('_'), exif) != null) file.delete()
+                } catch (e: Exception) {
+                    android.util.Log.w("MainActivity", "не удалось восстановить снимок: $e")
+                }
+            }
         }
     }
 

@@ -14,6 +14,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.os.Process
 import com.example.camaiapi.process.AdcSr
+import com.example.camaiapi.process.DarkGuard
 import com.example.camaiapi.process.GallerySaver
 import com.example.camaiapi.process.NeuralUpscaler
 import com.example.camaiapi.process.Quality
@@ -32,14 +33,16 @@ class AiService : Service() {
     companion object {
         const val ACTION = "com.example.camaiapi.AI_STATE"
 
+        /** [fallback] — готовый обычный снимок: попадёт в галерею, только если ИИ не справится. */
         fun start(
-            context: Context, input: File, name: String, exif: Int, engine: String, lut: String, minSide: Int,
-            quality: String
+            context: Context, input: File, fallback: File, name: String, exif: Int, engine: String,
+            processor: String, lut: String, minSide: Int, quality: String
         ) {
             val intent = Intent(context, AiService::class.java)
                 .putExtra("input", input.path).putExtra("name", name).putExtra("exif", exif)
                 .putExtra("engine", engine).putExtra("lut", lut).putExtra("minSide", minSide)
                 .putExtra("quality", quality)
+                .putExtra("fallback", fallback.path).putExtra("processor", processor)
             context.startForegroundService(intent)
         }
     }
@@ -99,58 +102,71 @@ class AiService : Service() {
 
     private fun process(job: Intent) {
         val input = File(job.getStringExtra("input") ?: return)
-        val engine = job.getStringExtra("engine") ?: "NPU"
+        val fallback = File(job.getStringExtra("fallback") ?: return)
+        val engine = job.getStringExtra("engine") ?: "X4"
+        val processor = job.getStringExtra("processor") ?: "NPU"
+        val name = job.getStringExtra("name") ?: "camaiapi"
+        val exif = job.getIntExtra("exif", 1)
         var uri: String? = null
         var message: String
         val started = System.currentTimeMillis()
         lastPercent = -1
+        firstTile = 0L
         try {
             var source = BitmapFactory.decodeFile(input.path) ?: error("не читается кадр")
-            var result: Bitmap
             val quality = Quality.values().firstOrNull { it.name == job.getStringExtra("quality") } ?: Quality.HIGH
+            val minSide = job.getIntExtra("minSide", 0)
             var note = ""
             val limit = if (engine == "ADCSR") quality.adcSide else quality.x4Side
             val input0 = max(source.width, source.height)
             if (input0 > limit) {
                 source = Bitmap.createScaledBitmap(source, source.width * limit / input0, source.height * limit / input0, true)
             }
-            if (engine == "ADCSR") {
-                val model = AdcSr.model(this) { report(0.3f * it, "качаю AdcSR (914 МБ)") }
-                report(0.31f, "загружаю модель")
-                result = AdcSr.upscale(model, source) { report(0.31f + 0.65f * it, eta(it, "AdcSR")) }
+            var result = if (engine == "ADCSR") {
+                runAdcSr(source, quality, processor) { note += it }
             } else {
-                val chosen = NeuralUpscaler.Backend.valueOf(engine)
                 val factor = if (max(source.width, source.height) <= 1024) 4 else 2
                 report(0.03f, "загружаю модель")
                 fun run(backend: NeuralUpscaler.Backend) =
                     NeuralUpscaler.upscale(this, source, factor, backend, quality.texture) {
-                        report(0.05f + 0.91f * it, eta(it, "x4plus"))
+                        report(0.05f + 0.9f * it, eta(it, "x4plus"))
                     }
-                result = try {
-                    run(chosen)
+                try {
+                    run(NeuralUpscaler.Backend.valueOf(processor))
                 } catch (e: Exception) {
-                    if (chosen != NeuralUpscaler.Backend.GPU) throw e
-                    note = " (GPU не запустился: ${e.message}; посчитано на Hexagon)"
+                    if (processor == "CPU") throw e
+                    note = " (NPU не запустился: ${e.message}; посчитано на CPU)"
                     firstTile = 0L
-                    run(NeuralUpscaler.Backend.NPU)
+                    run(NeuralUpscaler.Backend.CPU)
                 }
             }
-            firstTile = 0L
-            val minSide = job.getIntExtra("minSide", 0)
             val side = max(result.width, result.height)
-            if (side < minSide) {
-                result = Sharpen.resize(result, result.width * minSide / side, result.height * minSide / side)
+            // двойной проход даёт картинку крупнее нужной — сжимаем, фактура становится мельче и плотнее
+            val target = if (engine == "ADCSR" && quality.twoScale && minSide > 0 && side > minSide) minSide else max(side, minSide)
+            if (target > side) {
+                result = Sharpen.resize(result, result.width * target / side, result.height * target / side)
+            } else if (target < side) {
+                result = Bitmap.createScaledBitmap(result, result.width * target / side, result.height * target / side, true)
             }
-            report(0.97f, "резкость")
-            result = Sharpen.apply(result, quality.output)
-            report(0.98f, "сохраняю")
+            report(0.96f, "резкость и очистка теней")
+            result = DarkGuard.apply(Sharpen.apply(result, quality.output))
             Luts.load(File(filesDir, "luts"), job.getStringExtra("lut") ?: "")?.let { result = Luts.apply(result, it) }
-            val saved = GallerySaver.saveJpeg(this, result, "${job.getStringExtra("name")}_AI", job.getIntExtra("exif", 1))
-                ?: error("не удалось сохранить")
+            report(0.99f, "сохраняю")
+            val saved = GallerySaver.saveJpeg(this, result, name, exif) ?: error("не удалось сохранить")
             uri = saved.toString()
-            message = "ИИ $engine ${quality.label}: %.0f с".format((System.currentTimeMillis() - started) / 1000.0) + note
+            fallback.delete()
+            message = "ИИ $engine $processor ${quality.label}: %.0f с".format((System.currentTimeMillis() - started) / 1000.0) + note
         } catch (e: Throwable) {
-            message = "ИИ $engine не справился: ${e.message ?: e.javaClass.simpleName}"
+            message = "ИИ не справился (${e.message ?: e.javaClass.simpleName}), сохранён обычный снимок"
+            // ИИ не вышел — отдаём в галерею обычный снимок
+            try {
+                BitmapFactory.decodeFile(fallback.path)?.let {
+                    uri = GallerySaver.saveJpeg(this, it, name, exif)?.toString()
+                    if (uri != null) fallback.delete()
+                }
+            } catch (second: Throwable) {
+                message += "; он сохранится при следующем запуске"
+            }
         } finally {
             input.delete()
         }
@@ -158,6 +174,41 @@ class AiService : Service() {
             Intent(ACTION).setPackage(packageName)
                 .putExtra("done", true).putExtra("uri", uri).putExtra("text", message)
         )
+    }
+
+    private fun runAdcSr(source: Bitmap, quality: Quality, processor: String, note: (String) -> Unit): Bitmap {
+        val model = AdcSr.model(this) { report(0.3f * it, "качаю AdcSR (914 МБ)") }
+        var input = source
+        if (quality.twoScale && max(input.width, input.height) <= 640) {
+            input = Sharpen.resize(input, input.width * 2, input.height * 2)
+        }
+        report(0.31f, "загружаю модель")
+        fun run(nativeDir: String?) =
+            AdcSr.upscale(model, input, nativeDir) { report(0.31f + 0.64f * it, eta(it, "AdcSR")) }
+
+        if (processor != "NPU") return run(null)
+
+        // защита от вылета: если прошлый запуск на NPU убил процесс, в этой версии NPU больше не пробуем
+        val state = getSharedPreferences("ai", MODE_PRIVATE)
+        val version = packageManager.getPackageInfo(packageName, 0).versionName + ":" +
+            packageManager.getPackageInfo(packageName, 0).lastUpdateTime
+        if (state.getBoolean("npuRunning", false)) {
+            state.edit().putString("npuBroken", version).putBoolean("npuRunning", false).commit()
+        }
+        if (state.getString("npuBroken", null) == version) {
+            note(" (AdcSR на NPU роняет процесс, считаю на CPU)")
+            return run(null)
+        }
+        state.edit().putBoolean("npuRunning", true).commit()
+        return try {
+            run(applicationInfo.nativeLibraryDir)
+        } catch (e: Exception) {
+            note(" (NPU не справился: ${e.message}; посчитано на CPU)")
+            firstTile = 0L
+            run(null)
+        } finally {
+            state.edit().putBoolean("npuRunning", false).commit()
+        }
     }
 
     private var firstTile = 0L
