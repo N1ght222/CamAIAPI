@@ -42,6 +42,8 @@ import com.example.camaiapi.ui.LutPreview
 import com.example.camaiapi.ui.ShutterRing
 import com.example.camaiapi.process.Quality
 import com.example.camaiapi.process.Sharpen
+import com.example.camaiapi.process.ToneMatch
+import androidx.activity.OnBackPressedCallback
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.IntentFilter
@@ -98,6 +100,11 @@ class MainActivity : AppCompatActivity() {
     private var processorChoice = "NPU"
     private var frameCount = 0 // 0 — авто
     private var moonArrows = true
+    private var aiStrength = 70
+    private var aiPasses = 1
+    private var retryNpu = false
+    private var zoomBeforeMoon = 1f
+    private lateinit var moonExit: TextView
     private lateinit var video: VideoController
     private lateinit var moonFinder: MoonFinderView
     private lateinit var recordDot: RecordDot
@@ -259,6 +266,8 @@ class MainActivity : AppCompatActivity() {
         processorChoice = preferences.getString("proc", null) ?: "NPU"
         frameCount = preferences.getInt("frames", 0)
         moonArrows = preferences.getBoolean("moonArrows", true)
+        aiStrength = preferences.getInt("strength", 70)
+        aiPasses = preferences.getInt("passes", 1)
         quality = Quality.values().firstOrNull { it.name == preferences.getString("quality", null) } ?: Quality.HIGH
         showAiState()
         aiButton.setOnClickListener {
@@ -417,6 +426,28 @@ class MainActivity : AppCompatActivity() {
         moonFinder = MoonFinderView(this)
         moonFinder.visibility = View.GONE
         container.addView(moonFinder, FrameLayout.LayoutParams(-1, -1))
+        moonExit = TextView(this).apply {
+            text = "✕ Выйти из «Луны»"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            gravity = android.view.Gravity.CENTER
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            setBackgroundResource(R.drawable.bg_chip)
+            visibility = View.GONE
+            setOnClickListener { setMode(Mode.PHOTO) }
+        }
+        container.addView(moonExit, FrameLayout.LayoutParams(-2, -2, android.view.Gravity.TOP or android.view.Gravity.START).apply {
+            setMargins(dp(10), dp(10), 0, 0)
+        })
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                when {
+                    video.isRecording -> video.toggleRecord()
+                    mode != Mode.PHOTO -> setMode(Mode.PHOTO)
+                    else -> finish()
+                }
+            }
+        })
         recordDot = RecordDot(this)
         recordDot.alpha = 0f
         shutterButton.addView(recordDot, FrameLayout.LayoutParams(-1, -1))
@@ -485,7 +516,9 @@ class MainActivity : AppCompatActivity() {
     private fun updateMoonFinder() {
         if (mode == Mode.MOON && moonArrows && cameraReady) {
             moonFinder.start(
-                { previewView.getBitmap(90, 120) }, captureManager.focalFractions(), { zoom }, { viewScale }
+                { previewView.getBitmap(270, 360) }, captureManager.focalFractions(), { zoom }, { viewScale },
+                // луна в центре — приближаем
+                onCentered = { if (mode == Mode.MOON) applyZoom(10f) }
             )
         } else {
             moonFinder.stop()
@@ -493,7 +526,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun tapFocus(x: Float, y: Float) {
-        if (!cameraReady || mode == Mode.MOON) return
+        if (!cameraReady) return
+        if (mode == Mode.MOON) {
+            if (moonArrows) moonFinder.select(x / previewView.width, y / previewView.height)
+            return
+        }
         val nx = 0.5f + (x / previewView.width - 0.5f) / viewScale
         val ny = 0.5f + (y / previewView.height - 0.5f) / viewScale
         captureManager.focusAt(nx, ny, mode == Mode.MACRO)
@@ -565,6 +602,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun selectEngine(value: Engine, processor: String) {
+        if (processor == "NPU") retryNpu = true
         engine = value
         processorChoice = processor
         showAiState()
@@ -603,13 +641,28 @@ class MainActivity : AppCompatActivity() {
                 selectEngine(engine, processors[it])
                 refresh()
             }
+            if (engine != Engine.OFF) {
+                val strengths = listOf(25, 50, 70, 100)
+                section("Сила ИИ:")
+                segmented(strengths.map { "$it%" }, strengths.indexOf(aiStrength).coerceAtLeast(0)) {
+                    aiStrength = strengths[it]
+                    preferences.edit().putInt("strength", aiStrength).apply()
+                    refresh()
+                }
+                section("Проходы AdcSR:")
+                segmented(listOf("1", "2"), aiPasses - 1, engine == Engine.ADCSR) {
+                    aiPasses = it + 1
+                    preferences.edit().putInt("passes", aiPasses).apply()
+                    refresh()
+                }
+                note("Меньше силы — ближе к оригиналу. Второй проход: больше фактуры, примерно в 5 раз дольше")
+            }
             section("Качество:")
             segmented(Quality.values().map { it.label }, quality.ordinal) {
                 quality = Quality.values()[it]
                 preferences.edit().putString("quality", quality.name).apply()
                 refresh()
             }
-            note("Ultra Pro Res: AdcSR на зуме считает по увеличенному кадру — больше фактуры, в 4 раза дольше")
             extra {
                 val counts = listOf(0, 4, 8, 12)
                 section("Кадров в серии:")
@@ -835,16 +888,25 @@ class MainActivity : AppCompatActivity() {
         modeVideo.setTextColor(if (value == Mode.VIDEO) on else off)
         if (value == Mode.VIDEO) {
             moonFinder.stop()
+            moonExit.visibility = View.GONE
+            if (previous == Mode.MOON) zoom = zoomBeforeMoon
             if (previous != Mode.VIDEO) enterVideo()
             return
         }
         captureManager.clearFocus()
         captureManager.setMoonPreview(value == Mode.MOON)
         if (previous == Mode.VIDEO) exitVideo()
-        updateMoonFinder()
-        if (value == Mode.MOON && zoom < 5f) {
-            if (cameraReady) applyZoom(10f) else zoom = 10f
+        moonExit.visibility = if (value == Mode.MOON) View.VISIBLE else View.GONE
+        if (value == Mode.MOON && previous != Mode.MOON) {
+            zoomBeforeMoon = zoom
+            // со стрелками ищем на 1×, без них сразу приближаем
+            val start = if (moonArrows) 1f else 10f
+            if (cameraReady) applyZoom(start) else zoom = start
         }
+        if (value != Mode.MOON && previous == Mode.MOON) {
+            if (cameraReady) applyZoom(zoomBeforeMoon) else zoom = zoomBeforeMoon
+        }
+        updateMoonFinder()
         if (value == Mode.MACRO && cameraReady) {
             if (zoom < 2f) applyZoom(2f)
             captureManager.focusAt(0.5f, 0.5f, true)
@@ -1050,8 +1112,13 @@ class MainActivity : AppCompatActivity() {
         if (shotZoom > 1.001f) info.append("Зум: %.1f×\n".format(shotZoom))
         // кадр для ИИ сохраняем в файл: дальше его подхватит отдельный процесс, когда память уже свободна
         var aiInput: File? = null
-        bitmap = bitmap?.let { native ->
+        bitmap = bitmap?.let { developed ->
+            var native = developed
             try {
+                val seen = shot.thumb
+                if (seen != null && (shot.mode == Mode.PHOTO || shot.mode == Mode.MACRO)) {
+                    native = ToneMatch.apply(developed, seen)
+                }
                 if (shot.ai != Engine.OFF) {
                     val file = File(cacheDir, "ai_$t0.png")
                     file.outputStream().use { native.compress(Bitmap.CompressFormat.PNG, 100, it) }
@@ -1139,8 +1206,9 @@ class MainActivity : AppCompatActivity() {
                 try {
                     AiService.start(
                         this, input, spare, name, aiExif, shot.ai.name, shot.processor, shot.lut,
-                        if (shotZoom > 1.001f) 2048 else 0, shot.quality.name
+                        if (shotZoom > 1.001f) 2048 else 0, shot.quality.name, aiStrength, aiPasses, retryNpu
                     )
+                    retryNpu = false
                 } catch (e: Exception) {
                     thumbView.finish(thumb)
                     lastCaptureInfo += "\nИИ не запустился: ${e.message}"
