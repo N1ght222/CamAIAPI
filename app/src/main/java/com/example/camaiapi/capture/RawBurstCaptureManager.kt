@@ -327,6 +327,14 @@ class RawBurstCaptureManager(context: Context) {
         }
     }
 
+    /** Фокусное расстояние в долях ширины и высоты портретного кадра (для стрелок к луне). */
+    fun focalFractions(): Pair<Float, Float>? {
+        val chars = characteristicsStatic ?: return null
+        val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: return null
+        val sensor = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return null
+        return (focal / sensor.height) to (focal / sensor.width)
+    }
+
     /** Отдаёт ли камера сторонним приложениям RAW всего сенсора (например 50 Мп вместо 12). */
     fun fullResolutionRaw(): String {
         if (android.os.Build.VERSION.SDK_INT < 31) return "нет"
@@ -544,10 +552,12 @@ class RawBurstCaptureManager(context: Context) {
      * Ночь: выдержка до ~4 раз длиннее (но не дольше 125 мс — рука дрожит), ISO ниже настолько же и ещё на +1 EV
      * светлее; до 10 кадров. Меньше аналогового усиления = меньше шума. [maxFrames] — ограничение по памяти.
      */
-    fun planBurst(night: Boolean, maxFrames: Int, protectHighlights: Boolean): BurstPlan {
+    fun planBurst(night: Boolean, maxFrames: Int, protectHighlights: Boolean, wanted: Int = 0): BurstPlan {
         val t0 = lastAeExposureNs
         val iso0 = lastAeIso
-        val frames = (if (night) 12 else 8).coerceAtMost(maxFrames).coerceAtLeast(1)
+        // в темноте (высокое ISO) берём больше кадров: меньше шума
+        val automatic = if (night || iso0 > 1600) 12 else 8
+        val frames = (if (wanted > 0) wanted else automatic).coerceAtMost(maxFrames).coerceAtLeast(1)
         val er = exposureRangeNs
         val ir = isoRange
         if (!manualSensorSupported || er == null || ir == null || t0 <= 0L || iso0 <= 0) {
