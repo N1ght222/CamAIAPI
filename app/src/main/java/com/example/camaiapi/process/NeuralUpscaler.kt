@@ -13,7 +13,7 @@ object NeuralUpscaler {
     private const val MODEL = "sr.tflite" // скачивается при сборке, см. build.yml
     private const val PAD = 12
 
-    enum class Backend(val label: String) { NPU("Hexagon"), GPU("GPU"), CPU("CPU") }
+    enum class Backend(val label: String) { NPU("Hexagon"), CPU("CPU") }
 
     private fun direct(size: Int): ByteBuffer = ByteBuffer.allocateDirect(size).order(ByteOrder.nativeOrder())
 
@@ -45,10 +45,7 @@ object NeuralUpscaler {
                 options.setNumThreads((Runtime.getRuntime().availableProcessors() - 1).coerceIn(1, 7))
             } else {
                 val qnn = QnnDelegate.Options()
-                qnn.setBackendType(
-                    if (backend == Backend.GPU) QnnDelegate.Options.BackendType.GPU_BACKEND
-                    else QnnDelegate.Options.BackendType.HTP_BACKEND
-                )
+                qnn.setBackendType(QnnDelegate.Options.BackendType.HTP_BACKEND)
                 qnn.setSkelLibraryDir(context.applicationInfo.nativeLibraryDir)
                 // кэш скомпилированной модели: со второго снимка запуск намного быстрее
                 qnn.setCacheDir(context.codeCacheDir.absolutePath)
@@ -62,9 +59,7 @@ object NeuralUpscaler {
             }
             val interpreter = Interpreter(model, options)
             net = interpreter
-            // GPU один на всё: без пауз между кусками интерфейс телефона замирает
-            val pause = if (backend == Backend.GPU) 120L else 0L
-            return process(interpreter, source, factor, amount, pause, onProgress)
+            return process(interpreter, source, factor, amount, onProgress)
         } finally {
             net?.close()
             delegate?.close()
@@ -91,7 +86,7 @@ object NeuralUpscaler {
     }
 
     private fun process(
-        net: Interpreter, source: Bitmap, factor: Int, amount: Float, pause: Long, onProgress: (Float) -> Unit
+        net: Interpreter, source: Bitmap, factor: Int, amount: Float, onProgress: (Float) -> Unit
     ): Bitmap {
         val shape = net.getInputTensor(0).shape()
         val nchw = shape[1] == 3
@@ -132,7 +127,6 @@ object NeuralUpscaler {
             inBuffer.asFloatBuffer().put(inArray)
             outBuffer.rewind()
             net.run(inBuffer, outBuffer)
-            if (pause > 0) Thread.sleep(pause)
             outBuffer.rewind()
             outBuffer.asFloatBuffer().get(outArray)
 

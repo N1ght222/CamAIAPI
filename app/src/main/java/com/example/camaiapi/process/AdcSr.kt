@@ -16,7 +16,7 @@ import kotlin.math.sqrt
 
 /**
  * AdcSR (CVPR 2025): одношаговая диффузионная модель x4, ONNX-сборка skillsafe-ai.
- * Веса ~914 МБ скачиваются один раз. Считается на CPU.
+ * Веса ~914 МБ скачиваются один раз. Считается на NPU (через QNN) или CPU.
  */
 object AdcSr {
     private const val MODEL_URL =
@@ -93,7 +93,8 @@ object AdcSr {
         return mean.toFloat() to sqrt((squares / count - mean * mean).coerceAtLeast(1e-6)).toFloat()
     }
 
-    fun upscale(model: File, source: Bitmap, onProgress: (Float) -> Unit): Bitmap {
+    /** [nativeDir] не null — считать на Hexagon NPU. */
+    fun upscale(model: File, source: Bitmap, nativeDir: String?, onProgress: (Float) -> Unit): Bitmap {
         val env = OrtEnvironment.getEnvironment()
         val options = OrtSession.SessionOptions()
         options.setIntraOpNumThreads(5)
@@ -101,6 +102,19 @@ object AdcSr {
         options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
         options.setCPUArenaAllocator(false)
         options.setMemoryPatternOptimization(false)
+        if (nativeDir != null) {
+            // здесь DSP ищет свои библиотеки
+            android.system.Os.setenv(
+                "ADSP_LIBRARY_PATH", "$nativeDir;/system/lib/rfsa/adsp;/vendor/lib/rfsa/adsp;/vendor/dsp", true
+            )
+            options.addQnn(
+                mapOf(
+                    "backend_path" to "libQnnHtp.so",
+                    "htp_performance_mode" to "burst",
+                    "enable_htp_fp16_precision" to "1"
+                )
+            )
+        }
         val session = env.createSession(model.path, options)
         try {
             val w = source.width
@@ -137,6 +151,12 @@ object AdcSr {
                     // выравниваем цвет куска по оригиналу, как в тестовом скрипте AdcSR
                     val (inMean, inStd) = meanStd(tileIn, c * TILE * TILE, TILE * TILE)
                     val (outMean, outStd) = meanStd(tileOut, c * OUT * OUT, OUT * OUT)
+                    // в FP16 эта модель иногда переполняется и выдаёт мусор на гладких местах
+                    if (nativeDir != null) {
+                        check(!outMean.isNaN() && !outStd.isNaN() && (inStd < 0.02f || outStd > 0.2f * inStd)) {
+                            "NPU выдал неверный результат"
+                        }
+                    }
                     val scale = (inStd / outStd).coerceIn(0.5f, 2f)
                     for (j in 0 until OUT) {
                         val oy = y0 * 4 + j

@@ -15,12 +15,13 @@ enum class Quality(
     val x4Side: Int,         // предел входа x4plus
     val adcSide: Int,        // предел входа AdcSR
     val texture: Float,      // возврат микротекстуры поверх x4plus
-    val output: Float        // резкость результата ИИ
+    val output: Float,       // резкость результата ИИ
+    val twoScale: Boolean = false // AdcSR по увеличенному вдвое кадру: больше фактуры, в 4 раза дольше
 ) {
     LOW("Low", 1.2f, 0.9f, 0.4f, 1024, 384, 0.1f, 0.2f),
     MEDIUM("Medium", 1.0f, 0.75f, 0.7f, 1536, 640, 0.2f, 0.45f),
-    HIGH("High", 0.85f, 0.65f, 0.9f, 2048, 1024, 0.3f, 0.7f),
-    ULTRA("Ultra Pro Res", 0.7f, 0.55f, 1.1f, 2048, 1152, 0.4f, 0.95f)
+    HIGH("High", 0.7f, 0.55f, 1.1f, 2048, 1152, 0.4f, 0.95f),
+    ULTRA("Ultra Pro Res", 0.7f, 0.55f, 1.1f, 2048, 1152, 0.4f, 0.95f, true)
 }
 
 object Sharpen {
