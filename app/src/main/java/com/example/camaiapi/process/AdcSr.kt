@@ -93,11 +93,11 @@ object AdcSr {
         return mean.toFloat() to sqrt((squares / count - mean * mean).coerceAtLeast(1e-6)).toFloat()
     }
 
-    /** [nativeDir] не null — считать на Hexagon NPU. */
-    fun upscale(model: File, source: Bitmap, nativeDir: String?, onProgress: (Float) -> Unit): Bitmap {
+    /** [nativeDir] не null — считать на Hexagon NPU; [strict] — запретить уход части операций на CPU. */
+    fun upscale(model: File, source: Bitmap, nativeDir: String?, strict: Boolean, onProgress: (Float) -> Unit): Bitmap {
         val env = OrtEnvironment.getEnvironment()
         val options = OrtSession.SessionOptions()
-        options.setIntraOpNumThreads(5)
+        options.setIntraOpNumThreads(8)
         // экономим память: без арены и агрессивных оптимизаций, удваивающих веса
         options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
         options.setCPUArenaAllocator(false)
@@ -107,6 +107,7 @@ object AdcSr {
             android.system.Os.setenv(
                 "ADSP_LIBRARY_PATH", "$nativeDir;/system/lib/rfsa/adsp;/vendor/lib/rfsa/adsp;/vendor/dsp", true
             )
+            if (strict) options.addConfigEntry("session.disable_cpu_ep_fallback", "1")
             options.addQnn(
                 mapOf(
                     "backend_path" to "libQnnHtp.so",

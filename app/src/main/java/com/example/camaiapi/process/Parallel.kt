@@ -7,7 +7,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /** Делит цикл по строкам между всеми ядрами. Вложенные вызовы запрещены (взаимная блокировка пула). */
 object Parallel {
-    val threads = (Runtime.getRuntime().availableProcessors() - 1).coerceIn(1, 7) // одно ядро — системе
+    val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, 8)
 
     private val pool = Executors.newFixedThreadPool(threads) { r ->
         Thread(r, "cam-proc").apply { isDaemon = true }

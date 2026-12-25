@@ -42,7 +42,7 @@ object NeuralUpscaler {
         try {
             val options = Interpreter.Options()
             if (backend == Backend.CPU) {
-                options.setNumThreads((Runtime.getRuntime().availableProcessors() - 1).coerceIn(1, 7))
+                options.setNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(1, 8))
             } else {
                 val qnn = QnnDelegate.Options()
                 qnn.setBackendType(QnnDelegate.Options.BackendType.HTP_BACKEND)

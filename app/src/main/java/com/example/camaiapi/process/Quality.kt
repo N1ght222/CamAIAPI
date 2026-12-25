@@ -15,16 +15,40 @@ enum class Quality(
     val x4Side: Int,         // предел входа x4plus
     val adcSide: Int,        // предел входа AdcSR
     val texture: Float,      // возврат микротекстуры поверх x4plus
-    val output: Float,       // резкость результата ИИ
-    val twoScale: Boolean = false // AdcSR по увеличенному вдвое кадру: больше фактуры, в 4 раза дольше
+    val output: Float        // резкость результата ИИ
 ) {
     LOW("Low", 1.2f, 0.9f, 0.4f, 1024, 384, 0.1f, 0.2f),
     MEDIUM("Medium", 1.0f, 0.75f, 0.7f, 1536, 640, 0.2f, 0.45f),
     HIGH("High", 0.7f, 0.55f, 1.1f, 2048, 1152, 0.4f, 0.95f),
-    ULTRA("Ultra Pro Res", 0.7f, 0.55f, 1.1f, 2048, 1152, 0.4f, 0.95f, true)
+    ULTRA("Ultra Pro Res", 0.7f, 0.55f, 1.1f, 2048, 1152, 0.4f, 0.95f)
 }
 
 object Sharpen {
+    /** Смешивает результат ИИ с обычным увеличением: [strength] 1 — только ИИ, 0 — только оригинал. */
+    fun blend(ai: Bitmap, original: Bitmap, strength: Float): Bitmap {
+        if (strength >= 0.99f) return ai
+        val w = ai.width
+        val h = ai.height
+        val top = IntArray(w * h)
+        ai.getPixels(top, 0, w, 0, 0, w, h)
+        val bottom = IntArray(w * h)
+        resize(original, w, h).getPixels(bottom, 0, w, 0, 0, w, h)
+        val k = (strength * 256).toInt()
+        Parallel.forRange(h) { from, until ->
+            for (i in from * w until until * w) {
+                val a = top[i]
+                val b = bottom[i]
+                var color = 0xFF
+                for (shift in intArrayOf(16, 8, 0)) {
+                    val v = ((b shr shift) and 255) + (((((a shr shift) and 255) - ((b shr shift) and 255)) * k) shr 8)
+                    color = (color shl 8) or v.coerceIn(0, 255)
+                }
+                top[i] = color
+            }
+        }
+        return Bitmap.createBitmap(top, w, h, Bitmap.Config.ARGB_8888)
+    }
+
     /** Бикубическое увеличение (Catmull-Rom): заметно чётче системного билинейного. */
     fun resize(source: Bitmap, width: Int, height: Int): Bitmap {
         val w = source.width
