@@ -11,7 +11,8 @@ android {
         applicationId = "com.example.camaiapi"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
+        // номер сборки из ActionBuild: по нему приложение понимает, что вышло обновление
+        versionCode = (project.findProperty("buildNumber") as String?)?.toIntOrNull() ?: 1
         versionName = "1.0"
         ndk { abiFilters += "arm64-v8a" }
     }
@@ -19,9 +20,22 @@ android {
     // библиотеки NPU должны распаковываться на диск, иначе Hexagon их не увидит
     packaging { jniLibs { useLegacyPackaging = true } }
 
+    // постоянный ключ подписи, иначе новая версия не установится поверх старой
+    signingConfigs {
+        create("caa") {
+            storeFile = file("caa.keystore")
+            storePassword = "android"
+            keyAlias = "caa"
+            keyPassword = "android"
+        }
+    }
+
     buildTypes {
         // отладочная сборка считает фото в разы медленнее, поэтому отладку выключаем
-        getByName("debug") { isDebuggable = false }
+        getByName("debug") {
+            isDebuggable = false
+            if (file("caa.keystore").exists()) signingConfig = signingConfigs.getByName("caa")
+        }
         release {
             isMinifyEnabled = false
         }
@@ -36,7 +50,7 @@ android {
 }
 
 dependencies {
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android-qnn:1.22.0")
     implementation("com.qualcomm.qti:qnn-runtime:2.34.0")
     implementation("com.qualcomm.qti:qnn-litert-delegate:2.34.0")
     implementation("com.google.ai.edge.litert:litert:1.4.1")
