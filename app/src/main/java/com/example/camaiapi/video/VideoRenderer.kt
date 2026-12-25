@@ -145,7 +145,7 @@ class VideoRenderer(
         bind(0, GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTexture, denoiseProgram, "uCamera")
         bind(1, GLES30.GL_TEXTURE_2D, frames[1 - current], denoiseProgram, "uPrevious")
         GLES30.glUniformMatrix4fv(uniform(denoiseProgram, "uMatrix"), 1, false, matrix, 0)
-        GLES30.glUniform1f(uniform(denoiseProgram, "uStrength"), if (!denoise) 0f else if (light) 0.6f else 0.4f)
+        GLES30.glUniform1f(uniform(denoiseProgram, "uStrength"), if (!denoise) 0f else if (light) 0.75f else 0.4f)
         GLES30.glUniform2f(uniform(denoiseProgram, "uTexel"), 1f / width, 1f / height)
         val shift = steady?.correction(texture.timestamp) ?: floatArrayOf(0f, 0f, 0f)
         GLES30.glUniform2f(uniform(denoiseProgram, "uSize"), width.toFloat(), height.toFloat())
@@ -167,7 +167,7 @@ class VideoRenderer(
         if (encoderSurface != EGL14.EGL_NO_SURFACE) {
             EGL14.eglMakeCurrent(display, encoderSurface, encoderSurface, context)
             look(width, height)
-            EGLExt.eglPresentationTimeANDROID(display, encoderSurface, texture.timestamp)
+            EGLExt.eglPresentationTimeANDROID(display, encoderSurface, System.nanoTime())
             EGL14.eglSwapBuffers(display, encoderSurface)
             EGL14.eglMakeCurrent(display, screenSurface, screenSurface, context)
         }
@@ -320,6 +320,10 @@ void main() {
     float y = dot(sharp, W);
     float smoothColor = clamp((gain - 1.0) / 2.0, 0.0, 1.0);
     vec3 result = clamp(mix(sharp, vec3(y) + soft - vec3(dot(soft, W)), smoothColor), 0.0, 1.0);
+    // свет: вместе с яркостью поднимаем мелкие детали, слабые (шум) отсекаем
+    float detail = dot(c, W) - dot(s, W);
+    detail = sign(detail) * max(abs(detail) - 0.008, 0.0);
+    result = clamp(result + uLight * detail * min(gain, 2.5) * 0.7, 0.0, 1.0);
     if (uLutSize > 1.0) {
         result = texture(uLut, result * ((uLutSize - 1.0) / uLutSize) + 0.5 / uLutSize).rgb;
     }

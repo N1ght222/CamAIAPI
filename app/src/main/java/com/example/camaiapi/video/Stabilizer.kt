@@ -28,6 +28,7 @@ class Stabilizer(
         private const val SIZE = 512
     }
 
+    @Volatile var zoom = 1f
     private val manager = context.getSystemService(SensorManager::class.java)
     private val thread = HandlerThread("gyro").apply { start() }
     private val times = LongArray(SIZE)
@@ -75,7 +76,8 @@ class Stabilizer(
             initialized = true
         }
         val margin = (1f - 1f / CROP) / 2f
-        val limits = floatArrayOf(margin * height / focal, margin * width / focal, 0.05f)
+        val f = focal * zoom // при зуме то же дрожание сдвигает кадр сильнее
+        val limits = floatArrayOf(margin * height / f, margin * width / f, 0.05f)
         val delta = FloatArray(3)
         for (i in 0 until 3) {
             smooth[i] += (actual[i] - smooth[i]) * smoothing
@@ -84,6 +86,6 @@ class Stabilizer(
             delta[i] = if (abs(d) > limits[i]) limits[i] * Math.signum(d) else d
             smooth[i] = actual[i] - delta[i]
         }
-        return floatArrayOf(focal * delta[1], -focal * delta[0], -delta[2])
+        return floatArrayOf(f * delta[1], -f * delta[0], -delta[2])
     }
 }
