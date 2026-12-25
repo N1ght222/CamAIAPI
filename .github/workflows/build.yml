@@ -4,6 +4,9 @@ name: ActionBuild
 on:
   workflow_dispatch:
 
+permissions:
+  contents: write # для ключа подписи и релиза с APK
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -35,13 +38,26 @@ jobs:
           unzip -o /tmp/sr.zip -d /tmp/sr
           cp "$(find /tmp/sr -name '*.tflite' | head -n 1)" app/src/main/assets/sr.tflite
 
-      # лишняя копия Moon.kt, случайно залитая в ui/, ломает сборку
-      - name: Remove stray file
-        run: rm -f app/src/main/java/com/example/camaiapi/ui/Moon.kt
+      # лишние старые файлы, которые ломают сборку
+      - name: Remove stray files
+        run: rm -f app/src/main/java/com/example/camaiapi/ui/Moon.kt app/src/main/java/com/example/camaiapi/video/VideoActivity.kt
+
+      # ключ создаётся один раз и остаётся в репозитории
+      - name: Signing key
+        run: |
+          if [ ! -f app/caa.keystore ]; then
+            keytool -genkeypair -keystore app/caa.keystore -storepass android -keypass android -alias caa -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=CAA"
+            git config user.name "github-actions"
+            git config user.email "github-actions@users.noreply.github.com"
+            git add -f app/caa.keystore
+            git commit -m "Add signing key"
+            git push
+          fi
 
       - name: Build APK
         run: |
-          gradle assembleDebug --no-daemon
+          echo "${{ github.repository }}" > app/src/main/assets/repo.txt
+          gradle assembleDebug --no-daemon -PbuildNumber=${{ github.run_number }}
           cp app/build/outputs/apk/debug/app-debug.apk C.A.A.apk
 
       - name: Upload APK
@@ -49,3 +65,9 @@ jobs:
         with:
           path: C.A.A.apk
           archive: false
+
+      # отсюда приложение скачивает обновления
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "build-${{ github.run_number }}" C.A.A.apk --title "C.A.A build ${{ github.run_number }}" --notes "Сборка ActionBuild"
