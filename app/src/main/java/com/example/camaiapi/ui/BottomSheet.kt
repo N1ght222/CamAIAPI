@@ -6,7 +6,10 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.annotation.SuppressLint
 import android.view.Gravity
+import android.view.MotionEvent
+import android.widget.FrameLayout
 import android.view.View
 import android.view.Window
 import android.view.WindowManager
@@ -19,6 +22,8 @@ class BottomSheet(private val context: Context, private val title: String) {
     private val accent = 0xFFFFD60A.toInt()
     private val content = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val dialog = Dialog(context)
+    private var expanded = false
+    private var builder: (BottomSheet.() -> Unit)? = null
 
     private fun dp(v: Int) = (v * context.resources.displayMetrics.density).toInt()
 
@@ -42,9 +47,49 @@ class BottomSheet(private val context: Context, private val title: String) {
     /** Убирает всё, кроме заголовка: для перерисовки после выбора. */
     fun clear() {
         content.removeAllViews()
-        val handle = View(context).apply { background = round(0x66FFFFFF, 3) }
-        content.addView(handle, LinearLayout.LayoutParams(dp(36), dp(5)).apply { gravity = Gravity.CENTER_HORIZONTAL })
+        content.addView(handle(), LinearLayout.LayoutParams(-1, dp(30)))
         add(label(title, 20f, Color.WHITE, true), 12)
+    }
+
+    /** Полоска: потянуть вниз — спрятать панель, вверх — показать дополнительные настройки. */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun handle(): View {
+        val area = FrameLayout(context)
+        val bar = View(context).apply { background = round(0x88FFFFFF.toInt(), 3) }
+        area.addView(bar, FrameLayout.LayoutParams(dp(44), dp(5), Gravity.CENTER))
+        var startY = 0f
+        area.setOnTouchListener { view, e ->
+            val moved = e.rawY - startY
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startY = e.rawY
+                    view.parent.requestDisallowInterceptTouchEvent(true)
+                }
+                MotionEvent.ACTION_MOVE -> content.translationY = moved.coerceAtLeast(0f)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    content.animate().translationY(0f).setDuration(150).start()
+                    if (moved > dp(90) || (moved > dp(30) && !expanded)) {
+                        dialog.dismiss()
+                    } else if (moved > dp(30) || (moved < -dp(24) && !expanded)) {
+                        expanded = moved < 0
+                        redraw()
+                    }
+                }
+            }
+            true
+        }
+        return area
+    }
+
+    private fun redraw() {
+        val build = builder ?: return
+        clear()
+        build()
+    }
+
+    /** Настройки, которые видны только когда полоску потянули вверх. */
+    fun extra(build: BottomSheet.() -> Unit) {
+        if (expanded) build() else note("⌃ Потяни полоску вверх — дополнительные настройки")
     }
 
     fun section(text: String) = add(label(text.uppercase(), 12f, 0x99FFFFFF.toInt(), true), 16)
@@ -71,6 +116,7 @@ class BottomSheet(private val context: Context, private val title: String) {
     fun dismiss() = dialog.dismiss()
 
     fun show(build: BottomSheet.() -> Unit) {
+        builder = build
         clear()
         build()
         val scroll = ScrollView(context).apply {
