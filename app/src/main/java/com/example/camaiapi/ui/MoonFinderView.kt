@@ -64,6 +64,13 @@ class MoonFinderView(context: Context) : View(context), SensorEventListener {
     private var lastTime = 0L
     private val up = floatArrayOf(0f, 1f, 0f)
 
+    // без этого слой занимал весь экран и выталкивал нижнюю панель с кнопкой спуска
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val width = if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.EXACTLY) MeasureSpec.getSize(widthMeasureSpec) else 0
+        val height = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY) MeasureSpec.getSize(heightMeasureSpec) else 0
+        setMeasuredDimension(width, height)
+    }
+
     private val look = object : Runnable {
         override fun run() {
             val frame = grab?.invoke()
