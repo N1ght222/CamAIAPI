@@ -126,7 +126,7 @@ class AiService : Service() {
             }
             val original = source
             var result = if (engine == "ADCSR") {
-                runAdcSr(source, processor, job.getIntExtra("passes", 1), job.getBooleanExtra("retryNpu", false)) {
+                runAdcSr(source, job.getIntExtra("passes", 1)) {
                     note += it
                 }
             } else {
@@ -145,6 +145,7 @@ class AiService : Service() {
                     run(NeuralUpscaler.Backend.CPU)
                 }
             }
+            if (engine == "ADCSR") result = Sharpen.anchor(result, original)
             result = Sharpen.blend(result, original, job.getIntExtra("strength", 70) / 100f)
             val side = max(result.width, result.height)
             // два прохода дают картинку крупнее нужной — сжимаем, фактура становится плотнее
@@ -161,7 +162,7 @@ class AiService : Service() {
             val saved = GallerySaver.saveJpeg(this, result, name, exif) ?: error("не удалось сохранить")
             uri = saved.toString()
             fallback.delete()
-            message = "ИИ $engine $processor ${quality.label}: %.0f с".format((System.currentTimeMillis() - started) / 1000.0) + note
+            message = "ИИ $engine ${if (engine == "ADCSR") "CPU" else processor} ${quality.label}: %.0f с".format((System.currentTimeMillis() - started) / 1000.0) + note
         } catch (e: Throwable) {
             message = "ИИ не справился (${e.message ?: e.javaClass.simpleName}), сохранён обычный снимок"
             // ИИ не вышел — отдаём в галерею обычный снимок
@@ -182,57 +183,22 @@ class AiService : Service() {
         )
     }
 
-    private fun runAdcSr(
-        source: Bitmap, processor: String, passes: Int, retryNpu: Boolean, note: (String) -> Unit
-    ): Bitmap {
+    private fun runAdcSr(source: Bitmap, passes: Int, note: (String) -> Unit): Bitmap {
         val model = AdcSr.model(this) { report(0.3f * it, "качаю AdcSR (914 МБ)") }
         report(0.31f, "загружаю модель")
         // второй проход: результат первого, уменьшенный до 2x, подаём в модель ещё раз
         val twice = passes >= 2 && max(source.width, source.height) <= 640
         if (passes >= 2 && !twice) note(" (кадр велик для второго прохода)")
 
-        fun run(nativeDir: String?, strict: Boolean): Bitmap {
-            val share = if (twice) 0.13f else 0.64f
-            val first = AdcSr.upscale(model, source, nativeDir, strict) {
-                report(0.31f + share * it, eta(it * (if (twice) 0.2f else 1f), "AdcSR"))
-            }
-            if (!twice) return first
-            val middle = Bitmap.createScaledBitmap(first, source.width * 2, source.height * 2, true)
-            return AdcSr.upscale(model, middle, nativeDir, strict) {
-                report(0.44f + 0.51f * it, eta(0.2f + 0.8f * it, "AdcSR, проход 2"))
-            }
+        // только CPU: компиляция этой модели под NPU на телефоне убивает процесс
+        val share = if (twice) 0.13f else 0.64f
+        val first = AdcSr.upscale(model, source, null, false) {
+            report(0.31f + share * it, eta(it * (if (twice) 0.2f else 1f), "AdcSR"))
         }
-
-        if (processor != "NPU") return run(null, false)
-
-        // защита от вылета: если прошлый запуск на NPU убил процесс, в этой версии NPU больше не пробуем
-        val state = getSharedPreferences("ai", MODE_PRIVATE)
-        val version = packageManager.getPackageInfo(packageName, 0).versionName + ":" +
-            packageManager.getPackageInfo(packageName, 0).lastUpdateTime
-        if (retryNpu) state.edit().remove("npuBroken").putBoolean("npuRunning", false).commit()
-        if (state.getBoolean("npuRunning", false)) {
-            state.edit().putString("npuBroken", version).putBoolean("npuRunning", false).commit()
-        }
-        if (state.getString("npuBroken", null) == version) {
-            note(" (в прошлый раз NPU уронил процесс, считаю на CPU; выбери NPU заново, чтобы повторить)")
-            return run(null, false)
-        }
-        state.edit().putBoolean("npuRunning", true).commit()
-        return try {
-            // сначала целиком на NPU: если не выйдет, в сообщении будет причина
-            try {
-                run(applicationInfo.nativeLibraryDir, true).also { note(" (целиком на NPU)") }
-            } catch (strict: Exception) {
-                note(" (не всё умеет NPU: ${strict.message?.take(300)})")
-                firstTile = 0L
-                run(applicationInfo.nativeLibraryDir, false)
-            }
-        } catch (e: Exception) {
-            note(" (NPU не справился: ${e.message?.take(300)}; посчитано на CPU)")
-            firstTile = 0L
-            run(null, false)
-        } finally {
-            state.edit().putBoolean("npuRunning", false).commit()
+        if (!twice) return first
+        val middle = Bitmap.createScaledBitmap(first, source.width * 2, source.height * 2, true)
+        return AdcSr.upscale(model, middle, null, false) {
+            report(0.44f + 0.51f * it, eta(0.2f + 0.8f * it, "AdcSR, проход 2"))
         }
     }
 

@@ -144,6 +144,7 @@ class MainActivity : AppCompatActivity() {
                 statusText.text = text
                 return
             }
+            thumbView.removeCallbacks(aiWatchdog)
             val uri = intent.getStringExtra("uri")?.let { Uri.parse(it) }
             var thumb: Bitmap? = null
             if (uri != null) {
@@ -577,7 +578,7 @@ class MainActivity : AppCompatActivity() {
         aiButton.text = when {
             inVideo -> if (video.light) "Свет вкл" else "Свет выкл"
             engine == Engine.OFF -> "ИИ выкл"
-            else -> (if (engine == Engine.X4) "x4 " else "AdcSR ") + processorChoice
+            else -> if (engine == Engine.X4) "x4 $processorChoice" else "AdcSR CPU"
         }
         aiButton.setTextColor(if (active) 0xFFFFD54F.toInt() else 0x99FFFFFF.toInt())
     }
@@ -637,7 +638,8 @@ class MainActivity : AppCompatActivity() {
                 }
             )
             section("Выбор устройства расчёта:")
-            segmented(listOf("Hexagon NPU", "CPU"), processors.indexOf(processorChoice), engine != Engine.OFF) {
+            val shown = if (engine == Engine.ADCSR) 1 else processors.indexOf(processorChoice)
+            segmented(listOf("Hexagon NPU", "CPU"), shown, engine == Engine.X4) {
                 selectEngine(engine, processors[it])
                 refresh()
             }
@@ -657,6 +659,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 note("Меньше силы — ближе к оригиналу. Второй проход: больше фактуры, примерно в 5 раз дольше")
             }
+            if (engine == Engine.ADCSR) note("AdcSR только на CPU: загрузка на NPU убивает процесс")
             section("Качество:")
             segmented(Quality.values().map { it.label }, quality.ordinal) {
                 quality = Quality.values()[it]
@@ -845,6 +848,7 @@ class MainActivity : AppCompatActivity() {
             append("Камера: $cameraId\n")
             append("RAW: ${rawSize?.width}x${rawSize?.height}\n")
             append("RAW полного разрешения: ${captureManager.fullResolutionRaw()}\n")
+            append(cameraModes)
             append("Превью-буфер: ${previewSize?.width}x${previewSize?.height}\n")
             append("Видоискатель: ${previewView.width}x${previewView.height}\n")
             append("sensorOrientation=$sensorRotationDeg, телефон=$deviceOrientation°, EXIF=${jpegOrientation()}°")
@@ -1209,6 +1213,9 @@ class MainActivity : AppCompatActivity() {
                         if (shotZoom > 1.001f) 2048 else 0, shot.quality.name, aiStrength, aiPasses, retryNpu
                     )
                     retryNpu = false
+                    aiStartedAt = System.currentTimeMillis()
+                    thumbView.removeCallbacks(aiWatchdog)
+                    thumbView.postDelayed(aiWatchdog, 15_000)
                 } catch (e: Exception) {
                     thumbView.finish(thumb)
                     lastCaptureInfo += "\nИИ не запустился: ${e.message}"
@@ -1221,14 +1228,34 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private var aiStartedAt = 0L
+    private val cameraModes by lazy { captureManager.describeCameras() }
+
+    /** Если процесс ИИ убит системой, ответа не будет: замечаем это сами и отдаём обычный снимок. */
+    private val aiWatchdog = object : Runnable {
+        override fun run() {
+            val manager = getSystemService(ACTIVITY_SERVICE) as ActivityManager
+            val alive = manager.runningAppProcesses?.any { it.processName.endsWith(":ai") } == true
+            if (!alive && System.currentTimeMillis() - aiStartedAt > 15_000 && !capturing) {
+                thumbView.finish(null)
+                statusText.text = "ИИ остановлен системой — сохранён обычный снимок"
+                lastCaptureInfo += "\nПроцесс ИИ завершился без результата (не хватило памяти или сбой)"
+                publishPending(true)
+                updateDebug()
+                return
+            }
+            thumbView.postDelayed(this, 5000)
+        }
+    }
+
     /** Снимки, которые ИИ так и не обработал (процесс убит), отдаём в галерею как есть. */
-    private fun publishPending() {
+    private fun publishPending(force: Boolean = false) {
         if (capturing) return
         val manager = getSystemService(ACTIVITY_SERVICE) as ActivityManager
         if (manager.runningAppProcesses?.any { it.processName.endsWith(":ai") } == true) return
         processor.execute {
             File(filesDir, "pending").listFiles()?.forEach { file ->
-                if (System.currentTimeMillis() - file.lastModified() < 60_000) return@forEach
+                if (!force && System.currentTimeMillis() - file.lastModified() < 60_000) return@forEach
                 try {
                     val picture = BitmapFactory.decodeFile(file.path) ?: return@forEach
                     val base = file.nameWithoutExtension
