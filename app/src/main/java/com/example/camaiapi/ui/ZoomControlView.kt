@@ -26,7 +26,15 @@ class ZoomControlView @JvmOverloads constructor(context: Context, attrs: Attribu
             invalidate()
         }
 
-    private val presets = floatArrayOf(1f, 2f, 5f, 10f)
+    /** Зум широкоугольной камеры относительно основной (например 0.65), если она есть. */
+    var ultraWide: Float? = null
+        set(value) {
+            field = value
+            invalidate()
+        }
+
+    private val presets: FloatArray
+        get() = ultraWide?.let { floatArrayOf(it, 1f, 2f, 5f, 10f) } ?: floatArrayOf(1f, 2f, 5f, 10f)
     private val span = 2.6f // радиан на весь диапазон 1×…100×
     private val density = resources.displayMetrics.density
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
@@ -72,7 +80,7 @@ class ZoomControlView @JvmOverloads constructor(context: Context, attrs: Attribu
             canvas.drawCircle(cx, cy, dp(if (on) 21f else 15f), fill)
             text.color = if (on) yellow else Color.WHITE
             text.textSize = dp(if (on) 14f else 12f)
-            val label = if (on) format(zoom) else "${presets[i].toInt()}"
+            val label = if (on) format(zoom) else if (presets[i] < 1f) "%.1f".format(presets[i]) else "${presets[i].toInt()}"
             canvas.drawText(label, cx, cy - (text.ascent() + text.descent()) / 2f, text)
         }
     }
@@ -102,6 +110,8 @@ class ZoomControlView @JvmOverloads constructor(context: Context, attrs: Attribu
         for (i in 0..80) tick(i / 80f, dp(8f), 0x88FFFFFF.toInt(), null)
         for (z in intArrayOf(1, 2, 5, 10, 30, 100)) tick(position(z.toFloat()), dp(16f), Color.WHITE, "$z")
 
+        ultraWide?.let { tick(position(it), dp(16f), Color.WHITE, "%.1f".format(it)) }
+
         line.color = yellow
         line.strokeWidth = dp(3f)
         canvas.drawLine(cx, dp(26f), cx, dp(58f), line)
@@ -126,7 +136,7 @@ class ZoomControlView @JvmOverloads constructor(context: Context, attrs: Attribu
                     dial = true
                 }
                 if (dial) {
-                    val t = (position(zoom) - (event.x - lastX) / (radius() * span)).coerceIn(0f, 1f)
+                    val t = (position(zoom) - (event.x - lastX) / (radius() * span)).coerceIn(position(ultraWide ?: 1f), 1f)
                     zoom = 100f.pow(t)
                     onZoom(zoom)
                 }
