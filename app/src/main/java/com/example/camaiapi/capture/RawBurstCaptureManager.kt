@@ -335,6 +335,30 @@ class RawBurstCaptureManager(context: Context) {
         return (focal / sensor.height) to (focal / sensor.width)
     }
 
+    /** Самые большие размеры всех камер, включая скрытые id: есть ли где-то режим 50 Мп. */
+    fun describeCameras(): String {
+        val result = StringBuilder()
+        val listed = cameraManager.cameraIdList.toSet()
+        for (id in (listed + (0..127).map { it.toString() })) {
+            try {
+                val map = cameraManager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: continue
+                fun largest(format: Int): String {
+                    val sizes = (map.getOutputSizes(format)?.toList() ?: emptyList()) +
+                        (map.getHighResolutionOutputSizes(format)?.toList() ?: emptyList())
+                    val best = sizes.maxByOrNull { it.width.toLong() * it.height } ?: return "-"
+                    return "${best.width}x${best.height}"
+                }
+                val hidden = if (id in listed) "" else " (скрытая)"
+                result.append("Камера $id$hidden: JPEG ${largest(ImageFormat.JPEG)}, ")
+                    .append("YUV ${largest(ImageFormat.YUV_420_888)}, RAW ${largest(ImageFormat.RAW_SENSOR)}\n")
+            } catch (e: Exception) {
+                // такого id нет
+            }
+        }
+        return result.toString()
+    }
+
     /** Отдаёт ли камера сторонним приложениям RAW всего сенсора (например 50 Мп вместо 12). */
     fun fullResolutionRaw(): String {
         if (android.os.Build.VERSION.SDK_INT < 31) return "нет"
