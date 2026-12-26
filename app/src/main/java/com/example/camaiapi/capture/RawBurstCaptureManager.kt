@@ -264,8 +264,8 @@ class RawBurstCaptureManager(context: Context) {
                     onError(RuntimeException("ошибка открытия камеры, код=$error"))
                 }
             }, handler)
-        } catch (e: SecurityException) {
-            onError(e) // permission CAMERA не выдано
+        } catch (e: Exception) {
+            onError(e) // нет разрешения CAMERA или прошивка не пускает в скрытую камеру
         }
     }
 
@@ -335,14 +335,50 @@ class RawBurstCaptureManager(context: Context) {
         return (focal / sensor.height) to (focal / sensor.width)
     }
 
+    /** Фокусное расстояние в пересчёте на кадр 35 мм, или null. */
+    private fun equivalentFocal(chars: CameraCharacteristics): Float? {
+        val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: return null
+        val sensor = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return null
+        val diagonal = kotlin.math.sqrt(sensor.width * sensor.width + sensor.height * sensor.height)
+        return if (diagonal > 0f) focal * 43.27f / diagonal else null
+    }
+
+    /**
+     * Широкоугольная камера (часто скрытая): задняя, с RAW, заметно шире основной [mainId].
+     * Возвращает её id и зум относительно основной (например 0.65).
+     */
+    fun findUltraWide(mainId: String): Pair<String, Float>? {
+        val main = try {
+            equivalentFocal(cameraManager.getCameraCharacteristics(mainId))
+        } catch (e: Exception) {
+            null
+        } ?: return null
+        var best: Pair<String, Float>? = null
+        for (id in (0..15).map { it.toString() }) {
+            if (id == mainId) continue
+            try {
+                val chars = cameraManager.getCameraCharacteristics(id)
+                if (chars.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
+                // маленькие модули вроде макро на 2 Мп не берём
+                val size = findMaxRawSize(chars) ?: continue
+                if (size.width < 3000) continue
+                val ratio = (equivalentFocal(chars) ?: continue) / main
+                if (ratio < 0.85f && (best == null || ratio < best.second)) best = id to ratio.coerceAtLeast(0.4f)
+            } catch (e: Exception) {
+                // такого id нет
+            }
+        }
+        return best
+    }
+
     /** Самые большие размеры всех камер, включая скрытые id: есть ли где-то режим 50 Мп. */
     fun describeCameras(): String {
         val result = StringBuilder()
         val listed = cameraManager.cameraIdList.toSet()
         for (id in (listed + (0..127).map { it.toString() })) {
             try {
-                val map = cameraManager.getCameraCharacteristics(id)
-                    .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: continue
+                val chars = cameraManager.getCameraCharacteristics(id)
+                val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: continue
                 fun largest(format: Int): String {
                     val sizes = (map.getOutputSizes(format)?.toList() ?: emptyList()) +
                         (map.getHighResolutionOutputSizes(format)?.toList() ?: emptyList())
@@ -350,7 +386,18 @@ class RawBurstCaptureManager(context: Context) {
                     return "${best.width}x${best.height}"
                 }
                 val hidden = if (id in listed) "" else " (скрытая)"
-                result.append("Камера $id$hidden: JPEG ${largest(ImageFormat.JPEG)}, ")
+                val side = if (chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT) {
+                    "спереди"
+                } else {
+                    "сзади"
+                }
+                val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+                val sensor = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                result.append("Камера $id$hidden, $side: ")
+                    .append("f=%.2f мм, сенсор %.1f×%.1f, экв. %.0f мм, ".format(
+                        focal ?: 0f, sensor?.width ?: 0f, sensor?.height ?: 0f, equivalentFocal(chars) ?: 0f
+                    ))
+                    .append("JPEG ${largest(ImageFormat.JPEG)}, ")
                     .append("YUV ${largest(ImageFormat.YUV_420_888)}, RAW ${largest(ImageFormat.RAW_SENSOR)}\n")
             } catch (e: Exception) {
                 // такого id нет
