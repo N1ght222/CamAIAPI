@@ -189,6 +189,10 @@ class MainActivity : AppCompatActivity() {
     private var sensorRotationDeg = 90
 
     private var cameraReady = false
+    private var mainCameraId: String? = null
+    private var wide: Pair<String, Float>? = null // id ширика и его зум
+    private var wideChecked = false
+    private var onWide = false
     private var opening = false
 
     // Поворот телефона (0/90/180/270 по часовой) и текущий угол иконок интерфейса.
@@ -494,6 +498,7 @@ class MainActivity : AppCompatActivity() {
         shutterInner.animate().alpha(0f).setDuration(200).start()
         recordDot.animate().alpha(1f).setDuration(200).start()
         video.open()
+        zoomControl.ultraWide = null
         zoomControl.zoom = video.zoom
         statusText.text = "Видео"
         formatButton.text = video.label()
@@ -508,6 +513,7 @@ class MainActivity : AppCompatActivity() {
         recordDot.animate().alpha(0f).setDuration(200).start()
         setShutterEnabled(false)
         formatButton.text = saveFormat.label
+        zoomControl.ultraWide = wide?.second
         zoomControl.zoom = zoom
         showAiState()
         tryOpenCamera()
@@ -517,7 +523,7 @@ class MainActivity : AppCompatActivity() {
     private fun updateMoonFinder() {
         if (mode == Mode.MOON && moonArrows && cameraReady) {
             moonFinder.start(
-                { previewView.getBitmap(270, 360) }, captureManager.focalFractions(), { zoom }, { viewScale },
+                { previewView.getBitmap(270, 360) }, captureManager.focalFractions(), { lensZoom() }, { viewScale },
                 // луна в центре — приближаем
                 onCentered = { if (mode == Mode.MOON) applyZoom(10f) }
             )
@@ -560,11 +566,36 @@ class MainActivity : AppCompatActivity() {
         }.setStartDelay(0).start()
     }
 
+    /** Зум внутри открытой камеры: на ширике 1× — это весь его кадр. */
+    private fun lensZoom(): Float {
+        val ratio = wide?.second ?: 1f
+        return if (onWide) (zoom / ratio).coerceAtLeast(1f) else zoom.coerceAtLeast(1f)
+    }
+
+    private fun switchLens(toWide: Boolean) {
+        val id = (if (toWide) wide?.first else mainCameraId) ?: return
+        val raw = captureManager.getRawSize(id) ?: return
+        onWide = toWide
+        showCover(if (cameraReady) previewView.getBitmap(36, 48) else null)
+        cameraReady = false
+        opening = false
+        setShutterEnabled(false)
+        captureManager.close()
+        configureCamera(id, raw)
+        tryOpenCamera()
+    }
+
     private fun applyZoom(value: Float) {
         if (value != zoom) captureManager.clearFocus()
-        zoom = value.coerceIn(1f, 100f)
+        zoom = value.coerceIn(wide?.second ?: 1f, 100f)
+        val wantWide = wide != null && zoom < 0.999f
+        if (wantWide != onWide && cameraReady) {
+            zoomControl.zoom = zoom
+            switchLens(wantWide)
+            return
+        }
         // сколько может — кропает камера, остальное растягиваем на экране
-        viewScale = zoom / captureManager.setZoom(zoom)
+        viewScale = lensZoom() / captureManager.setZoom(lensZoom())
         previewView.setTransform(Matrix().apply {
             setScale(viewScale, viewScale, previewView.width / 2f, previewView.height / 2f)
         })
@@ -772,6 +803,11 @@ class MainActivity : AppCompatActivity() {
             statusText.text = "Не удалось узнать размер RAW у камеры $id"
             return
         }
+        mainCameraId = id
+        configureCamera(id, raw)
+    }
+
+    private fun configureCamera(id: String, raw: Size) {
         cameraId = id
         rawSize = raw
         sensorRotationDeg = captureManager.getSensorOrientation(id)
@@ -806,7 +842,13 @@ class MainActivity : AppCompatActivity() {
                     opening = false
                     cameraReady = true
                     setShutterEnabled(true)
+                    if (!wideChecked) {
+                        wideChecked = true
+                        wide = mainCameraId?.let { captureManager.findUltraWide(it) }
+                        zoomControl.ultraWide = wide?.second
+                    }
                     applyZoom(zoom)
+                    if (!cameraReady) return@runOnUiThread // applyZoom переключает на другую камеру
                     hideCover()
                     updateMoonFinder()
                     statusText.text = "RAW • ${rawSize?.width}×${rawSize?.height}"
@@ -819,6 +861,14 @@ class MainActivity : AppCompatActivity() {
                     statusText.text = "Ошибка камеры"
                     lastCaptureInfo = "Ошибка открытия камеры: ${e.message}"
                     updateDebug()
+                    if (onWide) {
+                        // прошивка не пускает в скрытый ширик: убираем кнопку и возвращаемся
+                        wide = null
+                        zoomControl.ultraWide = null
+                        zoom = 1f
+                        switchLens(false)
+                        statusText.text = "Широкий угол недоступен"
+                    }
                 }
             }
         )
@@ -939,7 +989,7 @@ class MainActivity : AppCompatActivity() {
     private fun runCapture() {
         capturing = true
         val shot = Shot(
-            mode, jpegOrientation(), saveFormat, zoom, engine, lutName, snapshot(), quality, processorChoice
+            mode, jpegOrientation(), saveFormat, lensZoom(), engine, lutName, snapshot(), quality, processorChoice
         )
         setShutterEnabled(false)
         postedProgress = 0f
