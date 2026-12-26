@@ -97,7 +97,7 @@ object AdcSr {
     fun upscale(model: File, source: Bitmap, nativeDir: String?, strict: Boolean, onProgress: (Float) -> Unit): Bitmap {
         val env = OrtEnvironment.getEnvironment()
         val options = OrtSession.SessionOptions()
-        options.setIntraOpNumThreads(8)
+        options.setIntraOpNumThreads(5) // энергосберегающие ядра только тормозят эту модель
         // экономим память: без арены и агрессивных оптимизаций, удваивающих веса
         options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
         options.setCPUArenaAllocator(false)
@@ -140,12 +140,21 @@ object AdcSr {
                         tileIn[c * TILE * TILE + y * TILE + x] = ((p shr (16 - 8 * c)) and 255) / 127.5f - 1f
                     }
                 }
-                buffer.rewind()
-                buffer.put(tileIn)
-                buffer.rewind()
-                OnnxTensor.createTensor(env, buffer, longArrayOf(1, 3, TILE.toLong(), TILE.toLong())).use { tensor ->
-                    session.run(mapOf("input" to tensor)).use { result ->
-                        (result.get(0) as OnnxTensor).floatBuffer.get(tileOut)
+                var flat = true
+                for (c in 0 until 3) if (meanStd(tileIn, c * TILE * TILE, TILE * TILE).second > 0.02f) flat = false
+                if (flat) {
+                    // ровное небо или стена: модели тут нечего восстанавливать, экономим минуты
+                    for (c in 0 until 3) for (j in 0 until OUT) for (i in 0 until OUT) {
+                        tileOut[c * OUT * OUT + j * OUT + i] = tileIn[c * TILE * TILE + (j / 4) * TILE + i / 4]
+                    }
+                } else {
+                    buffer.rewind()
+                    buffer.put(tileIn)
+                    buffer.rewind()
+                    OnnxTensor.createTensor(env, buffer, longArrayOf(1, 3, TILE.toLong(), TILE.toLong())).use { tensor ->
+                        session.run(mapOf("input" to tensor)).use { result ->
+                            (result.get(0) as OnnxTensor).floatBuffer.get(tileOut)
+                        }
                     }
                 }
                 for (c in 0 until 3) {

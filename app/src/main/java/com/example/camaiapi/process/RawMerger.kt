@@ -71,6 +71,7 @@ object RawMerger {
         val x0 = ((ref.width - cw) / 2) and 1.inv()
         val y0 = ((ref.height - ch) / 2) and 1.inv()
         val superRes = if (zoom >= 2f) SuperRes(x0, y0, cw, ch) else null
+        superRes?.let { it.prepare(refR, it.sigmaFor(ref.isoSensitivity)) }
         superRes?.add(refR, null)
         val motion = if (superRes != null) FloatArray(qw * qh * 3) else null
 

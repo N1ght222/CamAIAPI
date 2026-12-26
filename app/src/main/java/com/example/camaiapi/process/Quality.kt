@@ -24,6 +24,54 @@ enum class Quality(
 }
 
 object Sharpen {
+    /**
+     * Привязывает результат ИИ к оригиналу: уменьшенный обратно, он должен совпадать с тем, что снял сенсор.
+     * Так модель не может превратить рубчик ткани в листву.
+     */
+    fun anchor(ai: Bitmap, original: Bitmap): Bitmap {
+        val w = original.width
+        val h = original.height
+        val k = ai.width / w
+        if (k < 2 || ai.width != w * k || ai.height != h * k) return ai
+        val big = IntArray(ai.width * ai.height)
+        ai.getPixels(big, 0, ai.width, 0, 0, ai.width, ai.height)
+        val small = IntArray(w * h)
+        original.getPixels(small, 0, w, 0, 0, w, h)
+        val difference = FloatArray(w * h * 3)
+        Parallel.forRange(h) { from, until ->
+            for (y in from until until) for (x in 0 until w) for (c in 0 until 3) {
+                val shift = 16 - 8 * c
+                var sum = 0
+                for (j in 0 until k) for (i in 0 until k) sum += (big[(y * k + j) * ai.width + x * k + i] shr shift) and 255
+                difference[(y * w + x) * 3 + c] = ((small[y * w + x] shr shift) and 255) - sum.toFloat() / (k * k)
+            }
+        }
+        val width = ai.width
+        Parallel.forRange(ai.height) { from, until ->
+            for (y in from until until) {
+                val fy = ((y + 0.5f) / k - 0.5f).coerceIn(0f, h - 1f)
+                val y0 = fy.toInt()
+                val y1 = minOf(y0 + 1, h - 1)
+                val ty = fy - y0
+                for (x in 0 until width) {
+                    val fx = ((x + 0.5f) / k - 0.5f).coerceIn(0f, w - 1f)
+                    val x0 = fx.toInt()
+                    val x1 = minOf(x0 + 1, w - 1)
+                    val tx = fx - x0
+                    val p = big[y * width + x]
+                    var color = 0xFF
+                    for (c in 0 until 3) {
+                        val add = (difference[(y0 * w + x0) * 3 + c] * (1 - tx) + difference[(y0 * w + x1) * 3 + c] * tx) * (1 - ty) +
+                            (difference[(y1 * w + x0) * 3 + c] * (1 - tx) + difference[(y1 * w + x1) * 3 + c] * tx) * ty
+                        color = (color shl 8) or (((p shr (16 - 8 * c)) and 255) + add + 0.5f).toInt().coerceIn(0, 255)
+                    }
+                    big[y * width + x] = color
+                }
+            }
+        }
+        return Bitmap.createBitmap(big, width, ai.height, Bitmap.Config.ARGB_8888)
+    }
+
     /** Смешивает результат ИИ с обычным увеличением: [strength] 1 — только ИИ, 0 — только оригинал. */
     fun blend(ai: Bitmap, original: Bitmap, strength: Float): Bitmap {
         if (strength >= 0.99f) return ai
