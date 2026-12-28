@@ -1,0 +1,37 @@
+name: AdcSR NPU
+
+# запускается только кнопкой; нужен секрет репозитория QAI_HUB_API_TOKEN
+on:
+  workflow_dispatch:
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install
+        run: pip install qai-hub onnxruntime numpy
+
+      - name: Sign in to Qualcomm AI Hub
+        env:
+          TOKEN: ${{ secrets.QAI_HUB_API_TOKEN }}
+        run: |
+          test -n "$TOKEN" || { echo "Нет секрета QAI_HUB_API_TOKEN"; exit 1; }
+          qai-hub configure --api_token "$TOKEN"
+
+      - name: Compile and test AdcSR on Snapdragon 8 Gen 2
+        run: python tools/adcsr_npu.py
+
+      - name: Upload compiled model
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: adcsr-npu
+          path: out/
+          if-no-files-found: ignore
