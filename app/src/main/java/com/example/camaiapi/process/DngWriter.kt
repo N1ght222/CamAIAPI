@@ -69,6 +69,7 @@ object DngWriter {
         val pixels = ByteBuffer.allocate(w * h * 2).order(ByteOrder.LITTLE_ENDIAN)
         var logSum = 0.0
         var samples = 0
+        val histogram = IntArray(1024) // яркости зелёного: чтобы подсказка не выбивала света
         for (y in 0 until h) for (x in 0 until w) {
             val sx = sourceX(x, y)
             val sy = sourceY(x, y)
@@ -80,13 +81,20 @@ object DngWriter {
             val value = black[pos] + (raw - black[pos]) * gain(sx, sy, channel)
             pixels.putShort((value * scale).toInt().coerceIn(0, white).toShort())
             if (color == 1 && x % 16 < 2 && y % 16 < 2) {
-                logSum += ln(maxOf((value - black[pos]) / (f.whiteLevel - black[pos]), 0f) + 1e-4)
+                val level = maxOf((value - black[pos]) / (f.whiteLevel - black[pos]), 0f)
+                logSum += ln(level + 1e-4)
+                histogram[(level * 1023f).toInt().coerceAtMost(1023)]++
                 samples++
             }
         }
         // подсказка редакторам, на сколько стопов поднять тёмный кадр
         val average = if (samples > 0) kotlin.math.exp(logSum / samples) else 0.1
-        val baseline = (ln(0.1 / average) / ln(2.0)).coerceIn(0.0, 4.0).toFloat()
+        var above = 0
+        var bright = 1023
+        while (bright > 1 && above + histogram[bright] <= samples / 50) above += histogram[bright--]
+        // поднимаем не больше, чем позволяют 2% самых ярких точек
+        val headroom = ln(1023.0 / bright) / ln(2.0)
+        val baseline = minOf(ln(0.1 / average) / ln(2.0), headroom).coerceIn(0.0, 3.0).toFloat()
 
         val outCfa = IntArray(4)
         val outBlack = IntArray(4)
