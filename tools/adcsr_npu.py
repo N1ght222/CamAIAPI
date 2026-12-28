@@ -1,17 +1,20 @@
-"""Компилирует AdcSR под Snapdragon 8 Gen 2 в Qualcomm AI Hub и проверяет на настоящем устройстве."""
+"""Заранее компилирует AdcSR под Hexagon v73 (Snapdragon 8 Gen 2) прямо на Linux-сервере."""
+import glob
 import hashlib
+import json
 import os
 import sys
+import time
 import urllib.request
 
-import numpy as np
 import onnxruntime as ort
-import qai_hub as hub
+import onnxruntime_qnn as qnn_ep
 
 URL = "https://huggingface.co/skillsafe-ai/adcsr-x4-onnx-webgpu/resolve/main/adcsr_x4_mixed.onnx"
 SHA256 = "51e1f862b793e43f094ba9b980127635b41a1069b7fd981bd0f465367688eb40"
 MODEL = "adcsr.onnx"
-DEVICE = "Samsung Galaxy S23 (Family)"  # тот же чип, что в Poco F6 Pro
+PROVIDER = "QNNExecutionProvider"
+RESULT = "out/adcsr_ctx.onnx"
 
 
 def say(text):
@@ -30,85 +33,68 @@ def download():
         sys.exit("Файл модели повреждён")
 
 
-def tiles():
-    """Два проверочных куска: с деталями и почти ровный (на нём FP16 может переполниться)."""
-    y, x = np.mgrid[0:128, 0:128].astype(np.float32) / 127.0
-    detail = 0.6 * x - 0.3 + 0.3 * np.sign(np.sin(x * 60)) * (y > 0.5) + 0.3 * np.sin((x + y) * 40) * (y <= 0.5)
-    flat = 0.1 * y + 0.2
-    noise = np.random.default_rng(1).normal(0, 0.01, (128, 128)).astype(np.float32)
-    result = []
-    for base in (detail, flat):
-        image = np.stack([base + noise, base * 0.9 + noise, base * 0.8 + noise])[None]
-        result.append(np.clip(image, -1, 1).astype(np.float32))
-    return result
+def compile_model(devices, strict):
+    options = ort.SessionOptions()
+    options.log_severity_level = 2
+    options.add_session_config_entry("ep.context_enable", "1")
+    options.add_session_config_entry("ep.context_file_path", RESULT)
+    options.add_session_config_entry("ep.context_embed_mode", "0")
+    if strict:  # все операции обязаны уйти на NPU
+        options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    options.add_provider_for_devices(devices, {
+        "backend_path": qnn_ep.get_qnn_htp_path(),
+        "soc_model": "43",  # SM8550
+        "htp_arch": "73",
+        "htp_performance_mode": "burst",
+        "htp_graph_finalization_optimization_mode": "3",
+        "fp16_clamp_overflow": "1",  # иначе эта модель в FP16 может выдавать NaN
+        "enable_htp_prepare_only": "1",
+        "enable_framework_op_trace": "1",
+        "framework_op_trace_dir": "out",
+    })
+    started = time.time()
+    ort.InferenceSession(MODEL, sess_options=options)
+    print(f"Скомпилировано за {time.time() - started:.0f} с")
 
 
-def psnr(a, b):
-    error = float(np.mean((a - b) ** 2))
-    return 99.0 if error == 0 else 10 * np.log10(4.0 / error)
-
-
-def finish(job, name):
-    print(f"{name}: {job.url}", flush=True)
-    status = job.wait()
-    if not status.success:
-        sys.exit(f"{name} не удалось: {status.message}")
-    return job
+def report():
+    say("Что получилось")
+    for path in sorted(glob.glob("out/*")):
+        print(f"{path}: {os.path.getsize(path) / 1e6:.1f} МБ")
+    for path in glob.glob("out/*op_trace*.json"):
+        with open(path) as f:
+            trace = json.load(f)
+        print("сводка:", json.dumps(trace.get("summary"), ensure_ascii=False))
+        print("не поддержано NPU:", json.dumps(trace.get("unsupported_nodes"), ensure_ascii=False)[:3000])
 
 
 def main():
     download()
-    inputs = tiles()
-
-    say("Эталон на обычном процессоре")
-    session = ort.InferenceSession(MODEL, providers=["CPUExecutionProvider"])
-    name = session.get_inputs()[0].name
-    print("вход:", name, session.get_inputs()[0].shape, session.get_inputs()[0].type)
-    reference = [session.run(None, {name: t})[0] for t in inputs]
-    del session
-
-    say("Компиляция под NPU")
-    device = hub.Device(DEVICE)
-    compile_job = finish(
-        hub.submit_compile_job(
-            model=MODEL,
-            device=device,
-            input_specs={name: (1, 3, 128, 128)},
-            options="--target_runtime precompiled_qnn_onnx",
-        ),
-        "Компиляция",
-    )
-    target = compile_job.get_target_model()
+    print("onnxruntime", ort.__version__, "| onnxruntime-qnn", qnn_ep.__version__)
+    ort.register_execution_provider_library(PROVIDER, qnn_ep.get_library_path())
+    found = [d for d in ort.get_ep_devices() if d.ep_name == PROVIDER]
+    if not found:
+        sys.exit("QNN не нашёл ни одного устройства для компиляции")
+    devices = found[:1]
     os.makedirs("out", exist_ok=True)
-    print("Сохранено:", target.download("out/adcsr_8gen2"))
 
-    say("Скорость и память на настоящем чипе")
-    profile_job = finish(hub.submit_profile_job(model=target, device=device), "Замер")
-    profile = profile_job.download_profile()
-    summary = profile.get("execution_summary", {})
-    seconds = summary.get("estimated_inference_time", 0) / 1e6
-    memory = summary.get("estimated_inference_peak_memory", 0) / 1e6
-    units = {}
-    for op in profile.get("execution_detail", []):
-        units[op.get("compute_unit", "?")] = units.get(op.get("compute_unit", "?"), 0) + 1
-    print(f"Один кусок: {seconds:.2f} с, память до {memory:.0f} МБ, операции по блокам: {units}")
-
-    say("Проверка результата")
-    inference_job = finish(
-        hub.submit_inference_job(model=target, device=device, inputs={name: inputs}), "Прогон"
-    )
-    outputs = list(inference_job.download_output_data().values())[0]
-    good = True
-    for title, expected, got in zip(("детали", "ровный"), reference, outputs):
-        got = np.asarray(got, dtype=np.float32).reshape(expected.shape)
-        broken = not np.isfinite(got).all()
-        score = 0.0 if broken else psnr(expected, got)
-        print(f"{title}: PSNR относительно CPU {score:.1f} дБ, NaN: {'да' if broken else 'нет'}")
-        good = good and score > 30
-
+    say("Компиляция целиком под NPU")
+    ok = True
+    try:
+        compile_model(devices, strict=True)
+    except Exception as error:
+        print("Целиком не вышло:", str(error)[:3000])
+        say("Пробую с частью операций на процессоре")
+        try:
+            compile_model(devices, strict=False)
+        except Exception as second:
+            print("Не вышло:", str(second)[:3000])
+            ok = False
+    report()
     say("ИТОГ")
-    print(f"Время куска: {seconds:.2f} с")
-    print("Результат на NPU " + ("ГОДИТСЯ: пришли этот лог" if good else "НЕ совпадает с CPU: пришли этот лог"))
+    if not ok or not os.path.exists(RESULT):
+        sys.exit("Модель не скомпилировалась: пришли этот лог")
+    print("Модель готова: пришли этот лог")
 
 
 if __name__ == "__main__":
