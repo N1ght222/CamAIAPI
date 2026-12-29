@@ -126,7 +126,7 @@ class AiService : Service() {
             }
             val original = source
             var result = if (engine == "ADCSR") {
-                runAdcSr(source, job.getIntExtra("passes", 1)) {
+                runAdcSr(source, job.getIntExtra("passes", 1), processor) {
                     note += it
                 }
             } else {
@@ -162,7 +162,7 @@ class AiService : Service() {
             val saved = GallerySaver.saveJpeg(this, result, name, exif) ?: error("не удалось сохранить")
             uri = saved.toString()
             fallback.delete()
-            message = "ИИ $engine ${if (engine == "ADCSR") "CPU" else processor} ${quality.label}: %.0f с".format((System.currentTimeMillis() - started) / 1000.0) + note
+            message = "ИИ $engine $processor ${quality.label}: %.0f с".format((System.currentTimeMillis() - started) / 1000.0) + note
         } catch (e: Throwable) {
             message = "ИИ не справился (${e.message ?: e.javaClass.simpleName}), сохранён обычный снимок"
             // ИИ не вышел — отдаём в галерею обычный снимок
@@ -183,23 +183,45 @@ class AiService : Service() {
         )
     }
 
-    private fun runAdcSr(source: Bitmap, passes: Int, note: (String) -> Unit): Bitmap {
-        val model = AdcSr.model(this) { report(0.3f * it, "качаю AdcSR (914 МБ)") }
-        report(0.31f, "загружаю модель")
+    private fun runAdcSr(source: Bitmap, passes: Int, processor: String, note: (String) -> Unit): Bitmap {
         // второй проход: результат первого, уменьшенный до 2x, подаём в модель ещё раз
         val twice = passes >= 2 && max(source.width, source.height) <= 640
         if (passes >= 2 && !twice) note(" (кадр велик для второго прохода)")
 
-        // только CPU: компиляция этой модели под NPU на телефоне убивает процесс
-        val share = if (twice) 0.13f else 0.64f
-        val first = AdcSr.upscale(model, source, null, false) {
-            report(0.31f + share * it, eta(it * (if (twice) 0.2f else 1f), "AdcSR"))
+        fun run(model: File, nativeDir: String?): Bitmap {
+            val share = if (twice) 0.13f else 0.64f
+            val first = AdcSr.upscale(model, source, nativeDir) {
+                report(0.31f + share * it, eta(it * (if (twice) 0.2f else 1f), "AdcSR"))
+            }
+            if (!twice) return first
+            val middle = Bitmap.createScaledBitmap(first, source.width * 2, source.height * 2, true)
+            return AdcSr.upscale(model, middle, nativeDir) {
+                report(0.44f + 0.51f * it, eta(0.2f + 0.8f * it, "AdcSR, проход 2"))
+            }
         }
-        if (!twice) return first
-        val middle = Bitmap.createScaledBitmap(first, source.width * 2, source.height * 2, true)
-        return AdcSr.upscale(model, middle, null, false) {
-            report(0.44f + 0.51f * it, eta(0.2f + 0.8f * it, "AdcSR, проход 2"))
+
+        if (processor == "NPU") {
+            val state = getSharedPreferences("ai", MODE_PRIVATE)
+            if (state.getBoolean("npuRunning", false)) {
+                state.edit().putBoolean("npuRunning", false).commit()
+                note(" (в прошлый раз NPU уронил процесс, этот снимок на CPU)")
+            } else {
+                try {
+                    val model = AdcSr.npuModel(this) { report(0.3f * it, "качаю AdcSR для NPU (1 ГБ)") }
+                    report(0.31f, "загружаю модель")
+                    state.edit().putBoolean("npuRunning", true).commit()
+                    return run(model, applicationInfo.nativeLibraryDir)
+                } catch (e: Throwable) {
+                    note(" (NPU не справился: ${e.message?.take(300)}; посчитано на CPU)")
+                    firstTile = 0L
+                } finally {
+                    state.edit().putBoolean("npuRunning", false).commit()
+                }
+            }
         }
+        val model = AdcSr.model(this) { report(0.3f * it, "качаю AdcSR (914 МБ)") }
+        report(0.31f, "загружаю модель")
+        return run(model, null)
     }
 
     private var firstTile = 0L

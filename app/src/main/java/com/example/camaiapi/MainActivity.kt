@@ -609,7 +609,7 @@ class MainActivity : AppCompatActivity() {
         aiButton.text = when {
             inVideo -> if (video.light) "Свет вкл" else "Свет выкл"
             engine == Engine.OFF -> "ИИ выкл"
-            else -> if (engine == Engine.X4) "x4 $processorChoice" else "AdcSR CPU"
+            else -> (if (engine == Engine.X4) "x4 " else "AdcSR ") + processorChoice
         }
         aiButton.setTextColor(if (active) 0xFFFFD54F.toInt() else 0x99FFFFFF.toInt())
     }
@@ -669,8 +669,7 @@ class MainActivity : AppCompatActivity() {
                 }
             )
             section("Выбор устройства расчёта:")
-            val shown = if (engine == Engine.ADCSR) 1 else processors.indexOf(processorChoice)
-            segmented(listOf("Hexagon NPU", "CPU"), shown, engine == Engine.X4) {
+            segmented(listOf("Hexagon NPU", "CPU"), processors.indexOf(processorChoice), engine != Engine.OFF) {
                 selectEngine(engine, processors[it])
                 refresh()
             }
@@ -690,7 +689,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 note("Меньше силы — ближе к оригиналу. Второй проход: больше фактуры, примерно в 5 раз дольше")
             }
-            if (engine == Engine.ADCSR) note("AdcSR только на CPU: загрузка на NPU убивает процесс")
+            if (engine == Engine.ADCSR) note("Для NPU первый раз скачается ещё 1 ГБ (нужен запуск «AdcSR NPU» в GitHub)")
             section("Качество:")
             segmented(Quality.values().map { it.label }, quality.ordinal) {
                 quality = Quality.values()[it]
