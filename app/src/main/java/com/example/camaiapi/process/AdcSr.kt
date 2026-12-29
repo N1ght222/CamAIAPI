@@ -1,6 +1,7 @@
 package com.example.camaiapi.process
 
 import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtException
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.content.Context
@@ -16,13 +17,14 @@ import kotlin.math.sqrt
 
 /**
  * AdcSR (CVPR 2025): одношаговая диффузионная модель x4, ONNX-сборка skillsafe-ai.
- * Веса ~914 МБ скачиваются один раз. Считается на NPU (через QNN) или CPU.
+ * Веса скачиваются один раз: для CPU ~914 МБ, для NPU ~1 ГБ.
  */
 object AdcSr {
     private const val MODEL_URL =
         "https://huggingface.co/skillsafe-ai/adcsr-x4-onnx-webgpu/resolve/main/adcsr_x4_mixed.onnx"
     private const val SHA256 = "51e1f862b793e43f094ba9b980127635b41a1069b7fd981bd0f465367688eb40"
     private const val TILE = 128
+    private const val PROVIDER = "QNNExecutionProvider"
     private const val OUT = TILE * 4
     private const val OVERLAP = 32
 
@@ -39,14 +41,43 @@ object AdcSr {
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    /** Возвращает файл модели, при необходимости докачивая его с места обрыва. */
+    /** Возвращает файл модели для CPU, при необходимости докачивая его. */
     fun model(context: Context, onProgress: (Float) -> Unit): File {
         val file = File(context.filesDir, "models/adcsr_x4.onnx")
-        if (file.exists()) return file
+        if (!file.exists()) download(MODEL_URL, file, SHA256, onProgress)
+        return file
+    }
+
+    /**
+     * Модель, заранее скомпилированная под Hexagon (workflow «AdcSR NPU» кладёт её в релиз репозитория):
+     * маленький .onnx и гигабайтный .bin рядом с ним.
+     */
+    fun npuModel(context: Context, onProgress: (Float) -> Unit): File {
+        val repo = context.assets.open("repo.txt").bufferedReader().use { it.readText().trim() }
+        val base = "https://github.com/$repo/releases/download/adcsr-npu"
+        val folder = File(context.filesDir, "models/npu")
+        val graph = File(folder, "adcsr_ctx.onnx")
+        val weights = File(folder, "adcsr_ctx_qnn.bin")
+        if (graph.exists() && weights.exists()) return graph
+        val sums = URL("$base/sha256.txt").openStream().bufferedReader().use { reader ->
+            reader.readLines().associate { line ->
+                line.substringAfter("  ").trim() to line.substringBefore("  ").trim()
+            }
+        }
+        for (file in listOf(weights, graph)) {
+            if (file.exists()) continue
+            val sum = sums[file.name] ?: error("в релизе adcsr-npu нет ${file.name}")
+            download("$base/${file.name}", file, sum) { if (file == weights) onProgress(it) }
+        }
+        return graph
+    }
+
+    /** Скачивает с докачкой с места обрыва и сверяет контрольную сумму. */
+    private fun download(address: String, file: File, sum: String, onProgress: (Float) -> Unit) {
         file.parentFile?.mkdirs()
         val part = File(file.path + ".part")
         var done = part.length()
-        val connection = URL(MODEL_URL).openConnection() as HttpURLConnection
+        val connection = URL(address).openConnection() as HttpURLConnection
         connection.connectTimeout = 30_000
         connection.readTimeout = 60_000
         if (done > 0) connection.setRequestProperty("Range", "bytes=$done-")
@@ -67,12 +98,33 @@ object AdcSr {
                 }
             }
         }
-        if (sha256(part) != SHA256) {
+        if (sha256(part) != sum) {
             part.delete()
             error("файл модели повреждён, при следующем снимке скачается заново")
         }
         check(part.renameTo(file)) { "не удалось сохранить модель" }
-        return file
+    }
+
+    /** Подключает QNN к ONNX Runtime и направляет сессию на Hexagon. */
+    private fun useHexagon(env: OrtEnvironment, options: OrtSession.SessionOptions, nativeDir: String) {
+        // здесь DSP ищет свои библиотеки
+        android.system.Os.setenv(
+            "ADSP_LIBRARY_PATH", "$nativeDir;/system/lib/rfsa/adsp;/vendor/lib/rfsa/adsp;/vendor/dsp", true
+        )
+        val plugin = File(nativeDir).listFiles()?.firstOrNull { it.name.contains("providers_qnn") }
+            ?: error("в APK нет библиотеки QNN")
+        try {
+            env.registerExecutionProviderLibrary(PROVIDER, plugin.path)
+        } catch (e: OrtException) {
+            // уже подключена в этом процессе
+        }
+        val devices = env.epDevices.filter { it.epName == PROVIDER }
+        val npu = devices.firstOrNull { it.device.type.name == "NPU" } ?: devices.firstOrNull()
+            ?: error("QNN не видит NPU")
+        options.addExecutionProvider(
+            listOf(npu),
+            mapOf("backend_path" to "$nativeDir/libQnnHtp.so", "htp_performance_mode" to "burst")
+        )
     }
 
     private fun positions(n: Int): List<Int> {
@@ -93,8 +145,8 @@ object AdcSr {
         return mean.toFloat() to sqrt((squares / count - mean * mean).coerceAtLeast(1e-6)).toFloat()
     }
 
-    /** [nativeDir] не null — считать на Hexagon NPU; [strict] — запретить уход части операций на CPU. */
-    fun upscale(model: File, source: Bitmap, nativeDir: String?, strict: Boolean, onProgress: (Float) -> Unit): Bitmap {
+    /** [nativeDir] не null — считать на Hexagon NPU моделью из [npuModel]. */
+    fun upscale(model: File, source: Bitmap, nativeDir: String?, onProgress: (Float) -> Unit): Bitmap {
         val env = OrtEnvironment.getEnvironment()
         val options = OrtSession.SessionOptions()
         options.setIntraOpNumThreads(5) // энергосберегающие ядра только тормозят эту модель
@@ -102,20 +154,7 @@ object AdcSr {
         options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
         options.setCPUArenaAllocator(false)
         options.setMemoryPatternOptimization(false)
-        if (nativeDir != null) {
-            // здесь DSP ищет свои библиотеки
-            android.system.Os.setenv(
-                "ADSP_LIBRARY_PATH", "$nativeDir;/system/lib/rfsa/adsp;/vendor/lib/rfsa/adsp;/vendor/dsp", true
-            )
-            if (strict) options.addConfigEntry("session.disable_cpu_ep_fallback", "1")
-            options.addQnn(
-                mapOf(
-                    "backend_path" to "libQnnHtp.so",
-                    "htp_performance_mode" to "burst",
-                    "enable_htp_fp16_precision" to "1"
-                )
-            )
-        }
+        if (nativeDir != null) useHexagon(env, options, nativeDir)
         val session = env.createSession(model.path, options)
         try {
             val w = source.width
