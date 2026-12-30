@@ -155,8 +155,9 @@ class AiService : Service() {
             } else if (target < side) {
                 result = Bitmap.createScaledBitmap(result, result.width * target / side, result.height * target / side, true)
             }
-            report(0.96f, "резкость и очистка теней")
-            result = DarkGuard.apply(Sharpen.apply(result, quality.output))
+            report(0.96f, "завершаю")
+            // резкость поверх ИИ не накладываем (давала белую обводку); тени чистим только на совсем тёмном кадре
+            if (isVeryDark(result)) result = DarkGuard.apply(result)
             Luts.load(File(filesDir, "luts"), job.getStringExtra("lut") ?: "")?.let { result = Luts.apply(result, it) }
             report(0.99f, "сохраняю")
             val saved = GallerySaver.saveJpeg(this, result, name, exif) ?: error("не удалось сохранить")
@@ -222,6 +223,13 @@ class AiService : Service() {
         val model = AdcSr.model(this) { report(0.3f * it, "качаю AdcSR (914 МБ)") }
         report(0.31f, "загружаю модель")
         return run(model, null)
+    }
+
+    private fun isVeryDark(picture: Bitmap): Boolean {
+        val small = Bitmap.createScaledBitmap(picture, 32, 32, true)
+        val pixels = IntArray(32 * 32)
+        small.getPixels(pixels, 0, 32, 0, 0, 32, 32)
+        return pixels.sumOf { ((it shr 16) and 255) + ((it shr 8) and 255) + (it and 255) } / (32 * 32 * 3) < 50
     }
 
     private var firstTile = 0L

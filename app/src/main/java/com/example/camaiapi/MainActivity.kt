@@ -104,6 +104,18 @@ class MainActivity : AppCompatActivity() {
     private var aiPasses = 1
     private var retryNpu = false
     private var zoomBeforeMoon = 1f
+    private var phoneProcessing = true // до 5× кадр обрабатывает камера телефона
+    private var autoNight = true
+    private lateinit var nightBadge: TextView
+
+    /** Значок «авто-ночь» на видоискателе, как в штатной камере. */
+    private val nightWatch = object : Runnable {
+        override fun run() {
+            val on = autoNight && mode == Mode.PHOTO && zoom < 5f && cameraReady && captureManager.isDark()
+            nightBadge.visibility = if (on) View.VISIBLE else View.GONE
+            nightBadge.postDelayed(this, 500)
+        }
+    }
     private lateinit var moonExit: TextView
     private lateinit var video: VideoController
     private lateinit var moonFinder: MoonFinderView
@@ -155,6 +167,7 @@ class MainActivity : AppCompatActivity() {
             }
             thumbView.finish(thumb)
             lastCaptureInfo += "\n$text"
+            android.widget.Toast.makeText(this@MainActivity, text, android.widget.Toast.LENGTH_LONG).show()
             if (mode != Mode.VIDEO) {
                 statusText.text = if (text.startsWith("ИИ не справился")) "ИИ не вышел (см. i)" else "Готово ✓"
             }
@@ -273,6 +286,8 @@ class MainActivity : AppCompatActivity() {
         moonArrows = preferences.getBoolean("moonArrows", true)
         aiStrength = preferences.getInt("strength", 70)
         aiPasses = preferences.getInt("passes", 1)
+        phoneProcessing = preferences.getBoolean("phoneProcessing", true)
+        autoNight = preferences.getBoolean("autoNight", true)
         quality = Quality.values().firstOrNull { it.name == preferences.getString("quality", null) } ?: Quality.HIGH
         showAiState()
         aiButton.setOnClickListener {
@@ -453,6 +468,17 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         })
+        nightBadge = TextView(this).apply {
+            text = "☾ Авто-ночь"
+            setTextColor(0xFFFFD60A.toInt())
+            textSize = 13f
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setBackgroundResource(R.drawable.bg_chip)
+            visibility = View.GONE
+        }
+        container.addView(nightBadge, FrameLayout.LayoutParams(-2, -2, android.view.Gravity.TOP or android.view.Gravity.CENTER_HORIZONTAL).apply {
+            topMargin = dp(10)
+        })
         recordDot = RecordDot(this)
         recordDot.alpha = 0f
         shutterButton.addView(recordDot, FrameLayout.LayoutParams(-1, -1))
@@ -601,14 +627,17 @@ class MainActivity : AppCompatActivity() {
         })
         previewView.invalidate()
         zoomControl.zoom = zoom
+        showAiState()
     }
 
     private fun showAiState() {
         val inVideo = mode == Mode.VIDEO
-        val active = if (inVideo) video.light else engine != Engine.OFF
+        val waiting = !inVideo && engine != Engine.OFF && zoom < 5f
+        val active = if (inVideo) video.light else engine != Engine.OFF && !waiting
         aiButton.text = when {
             inVideo -> if (video.light) "Свет вкл" else "Свет выкл"
             engine == Engine.OFF -> "ИИ выкл"
+            waiting -> "ИИ с 5×"
             else -> (if (engine == Engine.X4) "x4 " else "AdcSR ") + processorChoice
         }
         aiButton.setTextColor(if (active) 0xFFFFD54F.toInt() else 0x99FFFFFF.toInt())
@@ -690,6 +719,7 @@ class MainActivity : AppCompatActivity() {
                 note("Меньше силы — ближе к оригиналу. Второй проход: больше фактуры, примерно в 5 раз дольше")
             }
             if (engine == Engine.ADCSR) note("Для NPU первый раз скачается ещё 1 ГБ (нужен запуск «AdcSR NPU» в GitHub)")
+            note("ИИ включается только от 5×")
             section("Качество:")
             segmented(Quality.values().map { it.label }, quality.ordinal) {
                 quality = Quality.values()[it]
@@ -705,6 +735,18 @@ class MainActivity : AppCompatActivity() {
                     refresh()
                 }
                 note("Авто: 8, в темноте 12. Больше кадров — меньше шума")
+                section("До 5× обрабатывает:")
+                segmented(listOf("Камера телефона", "Наш алгоритм"), if (phoneProcessing) 0 else 1) {
+                    phoneProcessing = it == 0
+                    preferences.edit().putBoolean("phoneProcessing", phoneProcessing).apply()
+                    refresh()
+                }
+                section("Авто-ночь:")
+                segmented(listOf("Выкл", "Вкл"), if (autoNight) 1 else 0) {
+                    autoNight = it == 1
+                    preferences.edit().putBoolean("autoNight", autoNight).apply()
+                    refresh()
+                }
                 section("Стрелки к луне:")
                 segmented(listOf("Выкл", "Вкл"), if (moonArrows) 1 else 0) {
                     moonArrows = it == 1
@@ -773,6 +815,8 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         if (orientationListener.canDetectOrientation()) orientationListener.enable()
         publishPending()
+        nightBadge.removeCallbacks(nightWatch)
+        nightBadge.post(nightWatch)
         if (mode == Mode.VIDEO) video.open()
         if (previewView.isAvailable && hasAllPermissions() && !cameraReady) {
             tryOpenCamera()
@@ -784,6 +828,7 @@ class MainActivity : AppCompatActivity() {
         orientationListener.disable()
         video.close()
         moonFinder.stop()
+        nightBadge.removeCallbacks(nightWatch)
         cameraReady = false
         opening = false
         setShutterEnabled(false)
@@ -987,14 +1032,83 @@ class MainActivity : AppCompatActivity() {
 
     private fun runCapture() {
         capturing = true
+        val night = autoNight && mode == Mode.PHOTO && zoom < 5f && captureManager.isDark()
+        val actual = if (night) Mode.NIGHT else mode
+        val phone = phoneProcessing && zoom < 5f && saveFormat.jpg &&
+            (actual == Mode.PHOTO || actual == Mode.MACRO) && captureManager.canCaptureProcessed()
         val shot = Shot(
-            mode, jpegOrientation(), saveFormat, lensZoom(), engine, lutName, snapshot(), quality, processorChoice
+            actual, jpegOrientation(), saveFormat, lensZoom(), if (zoom < 5f) Engine.OFF else engine,
+            lutName, snapshot(), quality, processorChoice
         )
         setShutterEnabled(false)
         postedProgress = 0f
         thumbView.start(shot.thumb)
         progress(0.03f)
-        if (shot.mode == Mode.MOON) captureMoon(shot) else captureSeries(shot)
+        when {
+            shot.mode == Mode.MOON -> captureMoon(shot)
+            phone -> capturePhone(shot)
+            else -> captureSeries(shot)
+        }
+    }
+
+    /** До 5×: всю обработку делает процессор камеры телефона; DNG снимаем отдельным кадром следом. */
+    private fun capturePhone(shot: Shot) {
+        statusText.text = "Снимаю…"
+        startRing(700L)
+        captureManager.captureProcessed(
+            shot.jpegDeg,
+            onResult = { bytes ->
+                if (shot.format.raw) {
+                    captureManager.captureBurst(
+                        frameCount = 1,
+                        onResult = { frames -> processor.execute { savePhone(bytes, frames.firstOrNull(), shot) } },
+                        onError = { _ -> processor.execute { savePhone(bytes, null, shot) } }
+                    )
+                } else {
+                    processor.execute { savePhone(bytes, null, shot) }
+                }
+            },
+            onError = { e -> captureFailed(e.message) }
+        )
+    }
+
+    private fun savePhone(bytes: ByteArray, raw: RawFrame?, shot: Shot) {
+        stopRing()
+        progress(0.4f)
+        val name = "camaiapi_${System.currentTimeMillis()}"
+        var uri: Uri? = null
+        var thumb: Bitmap? = null
+        val info = StringBuilder("Обработка телефона, зум %.1f×\n".format(shot.zoom))
+        try {
+            val orientation = android.media.ExifInterface(java.io.ByteArrayInputStream(bytes))
+                .getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1)
+            val degrees = when (orientation) { 6 -> 90; 3 -> 180; 8 -> 270; else -> 0 }
+            val lut = Luts.load(lutDir, shot.lut)
+            uri = if (lut == null) {
+                GallerySaver.saveJpegBytes(this, bytes, name)
+            } else {
+                val picture = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                GallerySaver.saveJpeg(this, Luts.apply(picture, lut), name, if (orientation == 0) 1 else orientation)
+            }
+            val small = BitmapFactory.Options().apply { inSampleSize = 8 }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, small)?.let { thumb = makeThumb(it, degrees) }
+            info.append(if (uri != null) "JPEG сохранён\n" else "Не удалось сохранить JPEG\n")
+            if (raw != null) {
+                val dng = GallerySaver.saveDng(this, raw, name, shot.jpegDeg, shot.zoom)
+                info.append(if (dng != null) "DNG сохранён\n" else "DNG не сохранён\n")
+            }
+        } catch (e: Throwable) {
+            info.append("Ошибка: ${e.message}\n")
+        }
+        runOnUiThread {
+            capturing = false
+            lastCaptureInfo = info.toString()
+            if (uri != null) lastSavedUri = uri
+            thumbView.finish(thumb)
+            statusText.text = if (uri != null) "Сохранено ✓" else "Ошибка сохранения"
+            setShutterEnabled(true)
+            updateDebug()
+        }
     }
 
     private fun captureFailed(message: String?) {
