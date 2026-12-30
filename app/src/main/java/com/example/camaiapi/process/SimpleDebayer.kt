@@ -245,7 +245,7 @@ object SimpleDebayer {
             }
         }
         val local = ShadeGrid(gw, gh, FloatArray(gw * gh) { k ->
-            (targetLogAvg.toFloat() / (base[k] * gain + 0.005f)).pow(0.25f).coerceIn(0.75f, 1.35f)
+            (targetLogAvg.toFloat() / (base[k] * gain + 0.005f)).pow(0.15f).coerceIn(0.85f, 1.25f)
         })
 
         // --- сборка: яркость после шумодава + резкость + цвет, тоновая кривая, гамма ---
@@ -281,6 +281,15 @@ object SimpleDebayer {
                         val detail = diff - diff.coerceIn(-thr, thr)
                         val limit = (0.15f * max(ydn, 0f) + 0.005f) * max(1f, opt.sharpen / 0.7f)
                         ysh = max(ydn + (opt.sharpen * detail).coerceIn(-limit, limit), 0f)
+                        // не выходим за яркости соседей: тогда вокруг контуров не бывает белой обводки
+                        var low = ydn
+                        var high = ydn
+                        for (dy in -1..1) for (dx in -1..1) {
+                            val v = ydF[i + dy * w + dx]
+                            if (v < low) low = v
+                            if (v > high) high = v
+                        }
+                        ysh = ysh.coerceIn(max(low, 0f), max(high, 0f))
                     }
 
                     var lg = local.at(bx * invW, by * invH)

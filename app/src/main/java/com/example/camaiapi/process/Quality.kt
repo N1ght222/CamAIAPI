@@ -19,8 +19,8 @@ enum class Quality(
 ) {
     LOW("Low", 1.2f, 0.9f, 0.4f, 1024, 384, 0.1f, 0.2f),
     MEDIUM("Medium", 1.0f, 0.75f, 0.7f, 1536, 640, 0.2f, 0.45f),
-    HIGH("High", 0.7f, 0.55f, 1.1f, 2048, 1152, 0.4f, 0.95f),
-    ULTRA("Ultra Pro Res", 0.7f, 0.55f, 1.1f, 2048, 1152, 0.4f, 0.95f)
+    HIGH("High", 0.7f, 0.55f, 0.8f, 2048, 1152, 0.3f, 0f),
+    ULTRA("Ultra Pro Res", 0.55f, 0.45f, 0.8f, 2048, 1152, 0.3f, 0f)
 }
 
 object Sharpen {

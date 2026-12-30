@@ -87,6 +87,10 @@ object GallerySaver {
         return context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
     }
 
+    /** Готовый JPEG от камеры сохраняется байт в байт. */
+    fun saveJpegBytes(context: Context, bytes: ByteArray, displayName: String): Uri? =
+        saveStream(context, displayName, "image/jpeg", "jpg") { out -> out.write(bytes) }
+
     /** Сохраняет RAW-кадр как .dng: кадрирует под зум [zoom] и поворачивает пиксели на [rotation] градусов. */
     fun saveDng(context: Context, frame: RawFrame, displayName: String, rotation: Int, zoom: Float): Uri? =
         saveStream(context, displayName, "image/x-adobe-dng", "dng") { out ->
