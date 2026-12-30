@@ -246,6 +246,28 @@ class RawBurstCaptureManager(context: Context) {
             }
         }, handler)
 
+        // ещё один поток: готовый JPEG от процессора камеры телефона
+        jpegReader = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            ?.getOutputSizes(ImageFormat.JPEG)
+            ?.maxByOrNull { it.width.toLong() * it.height }
+            ?.let { size ->
+                ImageReader.newInstance(size.width, size.height, ImageFormat.JPEG, 2).also { jpeg ->
+                    jpeg.setOnImageAvailableListener({ r ->
+                        val image = r.acquireNextImage() ?: return@setOnImageAvailableListener
+                        try {
+                            val buffer = image.planes[0].buffer
+                            val bytes = ByteArray(buffer.remaining())
+                            buffer.get(bytes)
+                            val done = onJpeg
+                            onJpeg = null
+                            done?.invoke(bytes)
+                        } finally {
+                            image.close()
+                        }
+                    }, handler)
+                }
+            }
+
         try {
             cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
@@ -279,7 +301,7 @@ class RawBurstCaptureManager(context: Context) {
     ) {
         try {
             device.createCaptureSession(
-                listOf(previewSurface, reader.surface),
+                listOfNotNull(previewSurface, reader.surface, jpegReader?.surface),
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
                         captureSession = session
@@ -292,12 +314,79 @@ class RawBurstCaptureManager(context: Context) {
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
-                        onError(RuntimeException("не удалось сконфигурировать capture session"))
+                        val jpeg = jpegReader
+                        if (jpeg != null) { // эта камера не тянет три потока — живём без «обработки телефона»
+                            jpegReader = null
+                            jpeg.close()
+                            configureSession(device, previewSurface, reader, handler, onOpened, onError)
+                        } else {
+                            onError(RuntimeException("не удалось сконфигурировать capture session"))
+                        }
                     }
                 },
                 handler
             )
         } catch (e: Exception) {
+            onError(e)
+        }
+    }
+
+    private var jpegReader: ImageReader? = null
+    @Volatile private var onJpeg: ((ByteArray) -> Unit)? = null
+
+    fun canCaptureProcessed(): Boolean = jpegReader != null
+
+    /** Темно по мнению автоэкспозиции: пора включать авто-ночь. */
+    fun isDark(): Boolean = lastAeIso >= 2000
+
+    /**
+     * Снимок, целиком обработанный процессором камеры телефона (его шумодав, резкость, тон),
+     * с тем же кропом, что и на видоискателе.
+     */
+    fun captureProcessed(rotation: Int, onResult: (ByteArray) -> Unit, onError: (Throwable) -> Unit) {
+        val device = cameraDevice
+        val session = captureSession
+        val reader = jpegReader
+        val handler = bgHandler
+        if (device == null || session == null || reader == null || handler == null) {
+            onError(IllegalStateException("камера не готова"))
+            return
+        }
+        onJpeg = onResult
+        try {
+            val request = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(reader.surface)
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                val region = focusRegion
+                if (region == null) {
+                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                } else {
+                    set(CaptureRequest.CONTROL_AF_MODE, focusMode)
+                    set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
+                    set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
+                }
+                set(CaptureRequest.JPEG_QUALITY, 97.toByte())
+                set(CaptureRequest.JPEG_ORIENTATION, rotation)
+                characteristicsStatic?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.let { a ->
+                    val w = (a.width() / previewZoom).toInt()
+                    val h = (a.height() / previewZoom).toInt()
+                    val left = (a.width() - w) / 2
+                    val top = (a.height() - h) / 2
+                    set(CaptureRequest.SCALER_CROP_REGION, Rect(left, top, left + w, top + h))
+                }
+            }
+            session.capture(request.build(), object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureFailed(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    failure: android.hardware.camera2.CaptureFailure
+                ) {
+                    onJpeg = null
+                    onError(RuntimeException("кадр не снят, reason=${failure.reason}"))
+                }
+            }, handler)
+        } catch (e: Exception) {
+            onJpeg = null
             onError(e)
         }
     }
@@ -773,6 +862,8 @@ class RawBurstCaptureManager(context: Context) {
         captureSession?.close(); captureSession = null
         cameraDevice?.close(); cameraDevice = null
         imageReader?.close(); imageReader = null
+        jpegReader?.close(); jpegReader = null
+        onJpeg = null
         previewSurface = null
         stopBackgroundThread()
         synchronized(this) {
