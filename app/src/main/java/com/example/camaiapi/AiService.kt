@@ -1,5 +1,7 @@
 package com.example.camaiapi
 
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -191,12 +193,20 @@ class AiService : Service() {
 
         fun run(model: File, nativeDir: String?): Bitmap {
             val share = if (twice) 0.13f else 0.64f
+            // запоминаем, докуда дошёл NPU: пригодится, если процесс упадёт
+            fun mark(p: Float) {
+                if (nativeDir != null) {
+                    getSharedPreferences("ai", MODE_PRIVATE).edit().putInt("npuPercent", (p * 100).toInt()).commit()
+                }
+            }
             val first = AdcSr.upscale(model, source, nativeDir) {
+                mark(it)
                 report(0.31f + share * it, eta(it * (if (twice) 0.2f else 1f), "AdcSR"))
             }
             if (!twice) return first
             val middle = Bitmap.createScaledBitmap(first, source.width * 2, source.height * 2, true)
             return AdcSr.upscale(model, middle, nativeDir) {
+                mark(it)
                 report(0.44f + 0.51f * it, eta(0.2f + 0.8f * it, "AdcSR, проход 2"))
             }
         }
@@ -204,13 +214,15 @@ class AiService : Service() {
         if (processor == "NPU") {
             val state = getSharedPreferences("ai", MODE_PRIVATE)
             if (state.getBoolean("npuRunning", false)) {
+                val why = npuCrashReason(state.getInt("npuPid", 0), state.getInt("npuPercent", 0))
                 state.edit().putBoolean("npuRunning", false).commit()
-                note(" (в прошлый раз NPU уронил процесс, этот снимок на CPU)")
+                note(" (в прошлый раз NPU уронил процесс$why; этот снимок на CPU)")
             } else {
                 try {
                     val model = AdcSr.npuModel(this) { report(0.3f * it, "качаю AdcSR для NPU (1 ГБ)") }
                     report(0.31f, "загружаю модель")
-                    state.edit().putBoolean("npuRunning", true).commit()
+                    state.edit().putBoolean("npuRunning", true)
+                        .putInt("npuPid", Process.myPid()).putInt("npuPercent", 0).commit()
                     return run(model, applicationInfo.nativeLibraryDir)
                 } catch (e: Throwable) {
                     note(" (NPU не справился: ${e.message?.take(300)}; посчитано на CPU)")
@@ -223,6 +235,23 @@ class AiService : Service() {
         val model = AdcSr.model(this) { report(0.3f * it, "качаю AdcSR (914 МБ)") }
         report(0.31f, "загружаю модель")
         return run(model, null)
+    }
+
+    /** Где и почему упал процесс [pid], в котором считал NPU. Причину Android сообщает с версии 11. */
+    private fun npuCrashReason(pid: Int, percent: Int): String {
+        var text = if (percent == 0) " при загрузке модели или на первой плитке" else " на $percent% счёта"
+        if (Build.VERSION.SDK_INT >= 31) text += ", чип ${Build.SOC_MODEL}"
+        if (Build.VERSION.SDK_INT < 30 || pid == 0) return text
+        val exit = getSystemService(ActivityManager::class.java)
+            .getHistoricalProcessExitReasons(packageName, pid, 1).firstOrNull() ?: return text
+        val reason = when (exit.reason) {
+            ApplicationExitInfo.REASON_LOW_MEMORY -> "не хватило памяти"
+            ApplicationExitInfo.REASON_CRASH_NATIVE -> "сбой в нативной библиотеке"
+            ApplicationExitInfo.REASON_CRASH -> "ошибка в коде приложения"
+            ApplicationExitInfo.REASON_SIGNALED -> "убит сигналом ${exit.status}"
+            else -> "код ${exit.reason}/${exit.status}"
+        }
+        return "$text: $reason, ${exit.description ?: "без описания"}, память ${exit.pss / 1024} МБ"
     }
 
     private fun isVeryDark(picture: Bitmap): Boolean {
