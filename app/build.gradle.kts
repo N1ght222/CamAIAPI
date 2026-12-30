@@ -9,7 +9,7 @@ android {
 
     defaultConfig {
         applicationId = "com.example.camaiapi"
-        minSdk = 26
+        minSdk = 27
         targetSdk = 35
         // номер сборки из ActionBuild: по нему приложение понимает, что вышло обновление
         versionCode = (project.findProperty("buildNumber") as String?)?.toIntOrNull() ?: 1
