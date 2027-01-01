@@ -19,7 +19,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install
-        run: pip install onnxruntime==1.30.0 onnxruntime-qnn==2.8.0 numpy
+        run: pip install onnxruntime==1.30.0 onnxruntime-qnn==2.8.0 onnx==1.19.1 numpy
 
       - name: Compile AdcSR for Snapdragon 8 Gen 2
         run: python tools/adcsr_npu.py
@@ -30,6 +30,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd out
-          sha256sum adcsr_ctx.onnx adcsr_ctx_qnn.bin > sha256.txt
+          sha256sum adcsr_part* > sha256.txt
           gh release delete adcsr-npu --yes --cleanup-tag || true
-          gh release create adcsr-npu adcsr_ctx.onnx adcsr_ctx_qnn.bin sha256.txt --latest=false --title "AdcSR для Hexagon v73" --notes "Модель для приложения, не APK"
+          gh release create adcsr-npu adcsr_part* sha256.txt --latest=false --title "AdcSR для Hexagon v73" --notes "Модель для приложения, не APK"
