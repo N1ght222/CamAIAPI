@@ -191,7 +191,7 @@ class AiService : Service() {
         val twice = passes >= 2 && max(source.width, source.height) <= 640
         if (passes >= 2 && !twice) note(" (кадр велик для второго прохода)")
 
-        fun run(model: File, nativeDir: String?): Bitmap {
+        fun run(parts: List<File>, nativeDir: String?): Bitmap {
             val share = if (twice) 0.13f else 0.64f
             // запоминаем, докуда дошёл NPU: пригодится, если процесс упадёт
             fun mark(p: Float) {
@@ -199,13 +199,13 @@ class AiService : Service() {
                     getSharedPreferences("ai", MODE_PRIVATE).edit().putInt("npuPercent", (p * 100).toInt()).commit()
                 }
             }
-            val first = AdcSr.upscale(model, source, nativeDir) {
+            val first = AdcSr.upscale(parts, source, nativeDir) {
                 mark(it)
                 report(0.31f + share * it, eta(it * (if (twice) 0.2f else 1f), "AdcSR"))
             }
             if (!twice) return first
             val middle = Bitmap.createScaledBitmap(first, source.width * 2, source.height * 2, true)
-            return AdcSr.upscale(model, middle, nativeDir) {
+            return AdcSr.upscale(parts, middle, nativeDir) {
                 mark(it)
                 report(0.44f + 0.51f * it, eta(0.2f + 0.8f * it, "AdcSR, проход 2"))
             }
@@ -234,7 +234,7 @@ class AiService : Service() {
         }
         val model = AdcSr.model(this) { report(0.3f * it, "качаю AdcSR (914 МБ)") }
         report(0.31f, "загружаю модель")
-        return run(model, null)
+        return run(listOf(model), null)
     }
 
     /** Где и почему упал процесс [pid], в котором считал NPU. Причину Android сообщает с версии 11. */
