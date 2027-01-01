@@ -1,5 +1,6 @@
 package com.example.camaiapi.process
 
+import ai.onnxruntime.OnnxJavaType
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtException
 import ai.onnxruntime.OrtEnvironment
@@ -12,6 +13,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.FloatBuffer
 import java.security.MessageDigest
 import kotlin.math.sqrt
 
@@ -49,27 +51,46 @@ object AdcSr {
     }
 
     /**
-     * Модель, заранее скомпилированная под Hexagon (workflow «AdcSR NPU» кладёт её в релиз репозитория):
-     * маленький .onnx и гигабайтный .bin рядом с ним.
+     * Модель, заранее скомпилированная под Hexagon (workflow «AdcSR NPU» кладёт её в релиз репозитория).
+     * Порезана на части: одним куском в гигабайт она не помещается в память NPU.
      */
-    fun npuModel(context: Context, onProgress: (Float) -> Unit): File {
+    fun npuModel(context: Context, onProgress: (Float) -> Unit): List<File> {
         val repo = context.assets.open("repo.txt").bufferedReader().use { it.readText().trim() }
         val base = "https://github.com/$repo/releases/download/adcsr-npu"
         val folder = File(context.filesDir, "models/npu")
-        val graph = File(folder, "adcsr_ctx.onnx")
-        val weights = File(folder, "adcsr_ctx_qnn.bin")
-        if (graph.exists() && weights.exists()) return graph
-        val sums = URL("$base/sha256.txt").openStream().bufferedReader().use { reader ->
-            reader.readLines().associate { line ->
-                line.substringAfter("  ").trim() to line.substringBefore("  ").trim()
-            }
+        val list = File(folder, "sha256.txt") // пишется последним: значит, скачано всё
+        fun parse(text: String) = text.lines().filter { it.isNotBlank() }.associate {
+            it.substringAfter("  ").trim() to it.substringBefore("  ").trim()
         }
-        for (file in listOf(weights, graph)) {
-            if (file.exists()) continue
-            val sum = sums[file.name] ?: error("в релизе adcsr-npu нет ${file.name}")
-            download("$base/${file.name}", file, sum) { if (file == weights) onProgress(it) }
+        fun graphs(names: Set<String>) = names.filter { it.matches(Regex("adcsr_part\\d+\\.onnx")) }
+            .sortedBy { it.filter(Char::isDigit).toInt() }.map { File(folder, it) }
+        val cached = if (list.exists()) list.readText() else null
+        // сверяемся с релизом, чтобы заметить пересобранную модель; без сети берём скачанную
+        val text = try {
+            val connection = URL("$base/sha256.txt").openConnection()
+            connection.connectTimeout = 5_000
+            connection.readTimeout = 5_000
+            connection.getInputStream().bufferedReader().use { it.readText() }
+        } catch (e: java.io.IOException) {
+            cached ?: throw e
         }
-        return graph
+        if (text == cached) {
+            val names = parse(text).keys
+            if (names.all { File(folder, it).exists() }) return graphs(names)
+        }
+        val sums = parse(text)
+        val result = graphs(sums.keys)
+        if (result.isEmpty()) error("в релизе adcsr-npu старая модель одним куском, запусти «AdcSR NPU» в GitHub ещё раз")
+        // старая цельная модель больше не нужна, а занимает гигабайт
+        for (old in listOf("adcsr_ctx.onnx", "adcsr_ctx_qnn.bin", "adcsr_ctx_qnn.bin.part")) File(folder, old).delete()
+        list.delete()
+        sums.entries.forEachIndexed { i, (name, sum) ->
+            val file = File(folder, name)
+            if (file.exists() && sha256(file) != sum) file.delete()
+            if (!file.exists()) download("$base/$name", file, sum) { onProgress((i + it) / sums.size) }
+        }
+        list.writeText(text)
+        return result
     }
 
     /** Скачивает с докачкой с места обрыва и сверяет контрольную сумму. */
@@ -145,8 +166,41 @@ object AdcSr {
         return mean.toFloat() to sqrt((squares / count - mean * mean).coerceAtLeast(1e-6)).toFloat()
     }
 
+    /** Промежуточный тензор между частями модели, отложенный на диск. */
+    private class Saved(val file: File, val shape: LongArray, val type: OnnxJavaType)
+
+    private fun save(tensor: OnnxTensor, file: File): Saved {
+        val data = tensor.byteBuffer
+        FileOutputStream(file).use { while (data.hasRemaining()) it.channel.write(data) }
+        return Saved(file, tensor.info.shape, tensor.info.type)
+    }
+
+    /** Запускает часть модели: вход «input» — плитка, остальные входы — выходы предыдущих частей. */
+    private fun run(
+        env: OrtEnvironment, session: OrtSession, tile: FloatBuffer, saved: Map<String, Saved>
+    ): OrtSession.Result {
+        val inputs = HashMap<String, OnnxTensor>()
+        try {
+            for (name in session.inputNames) {
+                inputs[name] = if (name == "input") {
+                    tile.rewind()
+                    OnnxTensor.createTensor(env, tile, longArrayOf(1, 3, TILE.toLong(), TILE.toLong()))
+                } else {
+                    val s = saved[name] ?: error("в частях модели не хватает тензора $name")
+                    val bytes = ByteBuffer.allocateDirect(s.file.length().toInt()).order(ByteOrder.nativeOrder())
+                    s.file.inputStream().use { input -> while (bytes.hasRemaining() && input.channel.read(bytes) >= 0) Unit }
+                    bytes.rewind()
+                    OnnxTensor.createTensor(env, bytes, s.shape, s.type)
+                }
+            }
+            return session.run(inputs)
+        } finally {
+            inputs.values.forEach { it.close() }
+        }
+    }
+
     /** [nativeDir] не null — считать на Hexagon NPU моделью из [npuModel]. */
-    fun upscale(model: File, source: Bitmap, nativeDir: String?, onProgress: (Float) -> Unit): Bitmap {
+    fun upscale(parts: List<File>, source: Bitmap, nativeDir: String?, onProgress: (Float) -> Unit): Bitmap {
         val env = OrtEnvironment.getEnvironment()
         val options = OrtSession.SessionOptions()
         options.setIntraOpNumThreads(5) // энергосберегающие ядра только тормозят эту модель
@@ -155,7 +209,10 @@ object AdcSr {
         options.setCPUArenaAllocator(false)
         options.setMemoryPatternOptimization(false)
         if (nativeDir != null) useHexagon(env, options, nativeDir)
-        val session = env.createSession(model.path, options)
+        val temp = File(parts[0].parentFile, "tmp")
+        temp.deleteRecursively()
+        temp.mkdirs()
+        var session: OrtSession? = null
         try {
             val w = source.width
             val h = source.height
@@ -171,29 +228,52 @@ object AdcSr {
             val tileOut = FloatArray(3 * OUT * OUT)
             val xs = positions(w)
             val ys = positions(h)
+            val tiles = ys.flatMap { y -> xs.map { x -> x to y } }
+            val saved = List(tiles.size) { HashMap<String, Saved>() }
             var done = 0
-            for (y0 in ys) for (x0 in xs) {
+
+            /** Заполняет tileIn и buffer; true — плитка ровная, модель ей не нужна. */
+            fun load(x0: Int, y0: Int): Boolean {
                 for (y in 0 until TILE) for (x in 0 until TILE) {
                     val p = pixels[(y0 + y).coerceAtMost(h - 1) * w + (x0 + x).coerceAtMost(w - 1)]
                     for (c in 0 until 3) {
                         tileIn[c * TILE * TILE + y * TILE + x] = ((p shr (16 - 8 * c)) and 255) / 127.5f - 1f
                     }
                 }
+                buffer.rewind()
+                buffer.put(tileIn)
                 var flat = true
                 for (c in 0 until 3) if (meanStd(tileIn, c * TILE * TILE, TILE * TILE).second > 0.02f) flat = false
-                if (flat) {
+                return flat
+            }
+
+            // все части кроме последней: часть загружается, проходит все плитки и освобождает память
+            for (part in 0 until parts.size - 1) {
+                env.createSession(parts[part].path, options).use { stage ->
+                    tiles.forEachIndexed { t, (x0, y0) ->
+                        if (!load(x0, y0)) {
+                            run(env, stage, buffer, saved[t]).use { result ->
+                                for ((name, value) in result) {
+                                    saved[t][name] = save(value as OnnxTensor, File(temp, "${t}_${part}_${saved[t].size}"))
+                                }
+                            }
+                        }
+                        onProgress((++done).toFloat() / (tiles.size * parts.size))
+                    }
+                }
+            }
+            val last = env.createSession(parts.last().path, options)
+            session = last
+
+            tiles.forEachIndexed { t, (x0, y0) ->
+                if (load(x0, y0)) {
                     // ровное небо или стена: модели тут нечего восстанавливать, экономим минуты
                     for (c in 0 until 3) for (j in 0 until OUT) for (i in 0 until OUT) {
                         tileOut[c * OUT * OUT + j * OUT + i] = tileIn[c * TILE * TILE + (j / 4) * TILE + i / 4]
                     }
                 } else {
-                    buffer.rewind()
-                    buffer.put(tileIn)
-                    buffer.rewind()
-                    OnnxTensor.createTensor(env, buffer, longArrayOf(1, 3, TILE.toLong(), TILE.toLong())).use { tensor ->
-                        session.run(mapOf("input" to tensor)).use { result ->
-                            (result.get(0) as OnnxTensor).floatBuffer.get(tileOut)
-                        }
+                    run(env, last, buffer, saved[t]).use { result ->
+                        (result.get(0) as OnnxTensor).floatBuffer.get(tileOut)
                     }
                 }
                 for (c in 0 until 3) {
@@ -221,8 +301,7 @@ object AdcSr {
                         }
                     }
                 }
-                done++
-                onProgress(done.toFloat() / (xs.size * ys.size))
+                onProgress((++done).toFloat() / (tiles.size * parts.size))
             }
 
             val result = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
@@ -241,8 +320,9 @@ object AdcSr {
             }
             return result
         } finally {
-            session.close()
+            session?.close()
             options.close()
+            temp.deleteRecursively()
         }
     }
 }
